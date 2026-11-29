@@ -1,0 +1,35 @@
+# dependencies & builds
+node_modules/
+dist/
+*.tsbuildinfo
+
+# local configuration and secrets — never commit
+.env
+.env.*
+!.env.example
+config/projects.json
+*.hash.json
+secrets/
+
+# runtime data, generated samples, research records
+.local/
+state/
+research-root/
+
+# tests & tooling
+test-results/
+playwright-report/
+blob-report/
+coverage/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log

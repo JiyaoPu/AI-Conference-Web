@@ -1,0 +1,36 @@
+{
+  "name": "ai-conference-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI Conference Research Workspace — web frontend and read-only gateway for APD/APR research with PiWeb agent commands.",
+  "type": "module",
+  "engines": { "node": ">=20.19" },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "typecheck": "tsc -b",
+    "serve": "python3 backend/server.py",
+    "sample": "python3 scripts/make_sample_research_root.py .local/sample",
+    "test": "npm run test:backend && npm run test:e2e",
+    "test:backend": "python3 -m unittest discover -s tests/backend -v",
+    "test:e2e": "npm run build && npm run sample && playwright test",
+    "test:remote": "playwright test --config playwright.remote.config.ts"
+  },
+  "dependencies": {
+    "jspdf": "^4.2.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "recharts": "^3.8.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.0",
+    "@types/node": "^25.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.0"
+  }
+}

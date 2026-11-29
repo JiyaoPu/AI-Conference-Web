@@ -1,0 +1,21 @@
+# systemd *user* unit for the AI Conference gateway.
+# Install:  cp deploy/aiconf-workspace.service.example ~/.config/systemd/user/aiconf-workspace.service
+#           (edit the two paths below), then:
+#           systemctl --user daemon-reload && systemctl --user enable --now aiconf-workspace.service
+# Keep it running after logout:  loginctl enable-linger "$USER"
+# All other settings come from <repo>/.env (see .env.example). Never put passwords here.
+[Unit]
+Description=AI Conference Web workspace gateway
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/AI-Conference-Web
+ExecStart=/usr/bin/python3 /path/to/AI-Conference-Web/backend/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

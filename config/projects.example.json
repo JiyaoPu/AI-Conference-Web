@@ -1,0 +1,54 @@
+{
+  "_comment": "Copy to config/projects.json (git-ignored) or point AICONF_PROJECTS_CONFIG at your file. All paths are relative to AICONF_RESEARCH_ROOT. Fields marked optional may be omitted. See README → 'Connecting real research data'.",
+  "projects": [
+    {
+      "_comment": "Layout 1: versions archived with a manifest.json (one folder per version, PDF hash, APR review folders).",
+      "id": "my-paper-a",
+      "name": "Paper A",
+      "subtitle": "Short topic line",
+      "paperPath": "apd-apr/runs/<run-id>/workspace/paper",
+      "proposal": "proposals/PAPER_A_PROPOSAL.md",
+      "proposalVersion": "v1",
+      "versionSource": "manifest",
+      "archivePath": "paper_a_versions",
+      "contributionIndices": [0, 1, 2],
+      "contributionHashes": ["<sha256 of paper.yaml contributions[0] text>", "<sha256 of [1]>", "<sha256 of [2]>"],
+      "innovationTitles": ["Contribution title 1", "Contribution title 2", "Contribution title 3"],
+      "innovationSummaries": ["One-line summary 1", "One-line summary 2", "One-line summary 3"],
+      "workspace": "apd-apr/runs/<run-id>/workspace",
+      "latex": {"mode": "manifest-archive", "archive": "paper_a_versions", "bundlePattern": "versions/{tag}/source_{tag}.tar.gz"},
+      "handoffs": "HANDOFF.jsonl",
+      "documents": {
+        "proposal": ["@root/proposals/PAPER_A_PROPOSAL.md", "proposal_loop/*/DECISION.md"],
+        "experiments": ["EXP_LOG.md"],
+        "apd": ["WRITE_LOG.md", "LOOP_CONTROL.md"]
+      },
+      "watch": ["paper_a_versions/manifest.json"],
+      "warnings": []
+    },
+    {
+      "_comment": "Layout 2: versions taken from completed APD write jobs in the job database; PDFs only where a hash-matching copy exists (archived build folders or the current build).",
+      "id": "my-paper-b",
+      "name": "Paper B",
+      "subtitle": "Short topic line",
+      "runId": "<run-id>",
+      "proposal": "proposals/PAPER_B_PROPOSAL.md",
+      "proposalVersion": "v1",
+      "versionSource": "jobs",
+      "requestPrefix": "paper-b-write-",
+      "archivePath": "paper_b_deliverables/versions",
+      "archivedBuilds": {"it12": "it12", "it13": "it13_pdf"},
+      "bindingOverrides": {"<review-job-id>": "MISMATCH: optional note shown for a specific APR review"},
+      "versionIndex": "VERSIONS.md",
+      "contributionIndices": [0, 1],
+      "contributionHashes": ["<sha256>", "<sha256>"],
+      "innovationTitles": ["Contribution title 1", "Contribution title 2"],
+      "innovationSummaries": ["One-line summary 1", "One-line summary 2"],
+      "workspace": "apd-apr/runs/<run-id>/workspace",
+      "latex": {"mode": "build-directories", "archive": "paper_b_deliverables/versions"},
+      "documents": {"proposal": ["@root/proposals/PAPER_B_PROPOSAL.md"], "experiments": ["paper/evidence/sealed/*.md"], "apd": ["paper/evidence/loop_log.md"]},
+      "watch": ["paper_b_deliverables/versions"],
+      "warnings": ["Optional caveat shown on the project, e.g. 'Early builds did not retain PDFs.'"]
+    }
+  ]
+}
