@@ -155,21 +155,57 @@ class Catalog:
                     by_id[r['version']]['reviews'].append(r)
         return versions, reviews, self.source(archive / 'manifest.json')
 
+    @staticmethod
+    def _repair_issues(result):
+        issues = []
+        pages, target = result.get('pages'), result.get('target_pages')
+        if result.get('length_status') == 'over_length' and pages and target:
+            issues.append(f'Length: {pages} pages vs target {target} pages (over_length)')
+        for item in result.get('editorial_issues') or []:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get('kind')
+            if kind == 'length':
+                continue
+            if kind == 'typesetting_overflow':
+                issues.append(f"Typesetting overflow: {item.get('count', '?')} overfull box warning(s)")
+            elif kind == 'image_review':
+                issues.append(f"Image review ({item.get('id', 'figure')}): {item.get('verdict') or item.get('status')}")
+            elif kind == 'required_figures' and item.get('missing_roles'):
+                issues.append(f"Missing required figures: {', '.join(item['missing_roles'])}")
+            elif kind == 'recovery' and item.get('stop_reason'):
+                rem = len(item.get('remaining') or [])
+                issues.append(f"Layout recovery stopped ({item['stop_reason']}; {rem} remaining item(s))")
+        return issues
+
     def job_versions(self, paper, rows, config):
-        """Versions from completed APD write jobs; PDFs only where a hash-matching copy is retained."""
+        """Versions from completed and repair-needed APD write jobs that produced a compiled PDF."""
         versions = []
         by_job = {}
-        # Completed builds only. Retries without PDF artifacts are not paper versions.
+        # Include completed builds AND draft_needs_*_repair builds that produced a compiled PDF.
+        # Genuine crash/transport failures without a PDF artifact remain excluded.
         prefix = config.get('requestPrefix', '')
-        writes = [j for j in rows if j['kind'] == 'write' and j['status'] == 'completed' and (not prefix or (j.get('request_id') or '').startswith(prefix))]
+        writes = []
+        for j in rows:
+            if j['kind'] != 'write':
+                continue
+            if prefix and not (j.get('request_id') or '').startswith(prefix):
+                continue
+            delivery_status = str((j.get('result') or {}).get('status') or '')
+            if j['status'] == 'completed' or (j['status'] == 'failed' and 'repair' in delivery_status):
+                writes.append(j)
         archive = self.root / config.get('archivePath', '.')
         archived = config.get('archivedBuilds', {})
         current = paper / 'build/paper.pdf'
         current_hash = sha(current) if current.is_file() else None
         for j in writes:
-            artifact = next((a for a in j['result'].get('artifacts', []) if a.get('path') == 'build/paper.pdf'), None)
+            res = j.get('result') or {}
+            artifact = next((a for a in res.get('artifacts', []) if a.get('path') == 'build/paper.pdf'), None)
             if not artifact:
                 continue
+            is_repair = j['status'] != 'completed'
+            build_status = 'needs_repair' if is_repair else 'completed'
+            delivery_status = str(res.get('status') or ('draft_needs_layout_repair' if is_repair else 'completed'))
             name = (j.get('request_id') or j['id']).removeprefix(prefix)
             pdf_hash = artifact.get('sha256')
             pdf_path = archive / archived.get(name, '_missing') / 'paper.pdf'
@@ -179,9 +215,16 @@ class Catalog:
             elif pdf_hash == current_hash:
                 pdf = self.asset(current, 'pdf')
             reasons, source, reason_kind = self.feedback(j, paper)
+            repair_issues = self._repair_issues(res) if is_repair else []
             is_current = bool(pdf and pdf['label'] == str(current.relative_to(self.root)))
+            if is_repair:
+                kind = 'Draft · needs layout repair' if pdf else 'Draft · needs layout repair (PDF not retained)'
+            else:
+                kind = ('Current verified build' if is_current else 'Archived build') if pdf else 'Build record · PDF not retained'
             v = {'id': name, 'jobId': j['id'], 'date': iso(j.get('finished') or j['created']), 'pdfHash': pdf_hash, 'pdf': pdf,
-                 'pages': j['result'].get('pages'), 'kind': ('Current verified build' if is_current else 'Archived build') if pdf else 'Build record · PDF not retained',
+                 'pages': res.get('pages'), 'targetPages': res.get('target_pages'),
+                 'buildStatus': build_status, 'deliveryStatus': delivery_status, 'repairIssues': repair_issues,
+                 'kind': kind,
                  'source': None, 'reasons': reasons, 'reasonSource': source, 'reasonKind': reason_kind, 'reviews': []}
             versions.append(v)
             by_job[j['id']] = v

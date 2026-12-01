@@ -276,5 +276,79 @@ class PasswordGateTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/__login", "x" * 2000, other)[0].status, 413)
 
 
+class CatalogRepairBuildTests(unittest.TestCase):
+    def test_completed_and_repair_builds_both_exposed_with_distinct_status(self):
+        import hashlib
+        import tempfile
+        import catalog
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paper = root / "runs/demo/paper"
+            build = paper / "build"
+            build.mkdir(parents=True)
+            pdf_bytes = b"%PDF-1.4 repair draft\n"
+            (build / "paper.pdf").write_bytes(pdf_bytes)
+            pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+            rows = [
+                {
+                    "id": "job-done",
+                    "request_id": "demo-write-1",
+                    "kind": "write",
+                    "status": "completed",
+                    "created": 100.0,
+                    "finished": 110.0,
+                    "result": {
+                        "status": "completed",
+                        "pages": 12,
+                        "target_pages": 12,
+                        "artifacts": [{"path": "build/paper.pdf", "sha256": "0" * 64}],
+                    },
+                    "sources": {},
+                },
+                {
+                    "id": "job-503",
+                    "request_id": "demo-write-2",
+                    "kind": "write",
+                    "status": "failed",
+                    "created": 150.0,
+                    "finished": 155.0,
+                    "result": {},
+                    "sources": {},
+                },
+                {
+                    "id": "job-repair",
+                    "request_id": "demo-write-3",
+                    "kind": "write",
+                    "status": "failed",
+                    "created": 200.0,
+                    "finished": 220.0,
+                    "result": {
+                        "status": "draft_needs_layout_repair",
+                        "pages": 19,
+                        "target_pages": 15,
+                        "length_status": "over_length",
+                        "editorial_issues": [
+                            {"kind": "typesetting_overflow", "count": 3},
+                            {"kind": "image_review", "id": "apd-appealer", "verdict": "revise"},
+                        ],
+                        "artifacts": [{"path": "build/paper.pdf", "sha256": pdf_sha}],
+                    },
+                    "sources": {},
+                },
+            ]
+            cat = catalog.Catalog(root)
+            versions, _, _ = cat.job_versions(paper, rows, {"requestPrefix": "demo-", "archivePath": "runs/demo/paper/build"})
+            by_id = {v["id"]: v for v in versions}
+            self.assertEqual(set(by_id.keys()), {"write-1", "write-3"})
+            self.assertEqual(by_id["write-1"]["buildStatus"], "completed")
+            self.assertEqual(by_id["write-3"]["buildStatus"], "needs_repair")
+            self.assertEqual(by_id["write-3"]["kind"], "Draft · needs layout repair")
+            self.assertIsNotNone(by_id["write-3"]["pdf"])
+            self.assertTrue(any("over_length" in x for x in by_id["write-3"]["repairIssues"]))
+            self.assertTrue(any("Typesetting overflow: 3" in x for x in by_id["write-3"]["repairIssues"]))
+
+
 if __name__ == "__main__":
     unittest.main()
