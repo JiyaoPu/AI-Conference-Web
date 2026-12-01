@@ -491,7 +491,8 @@ def handler_for(store: Store, static_root: Path | str | None = None, access: Acc
                     return self.stream(parse_qs(urlsplit(self.path).query).get("project", [""])[0])
                 if path == "/api/operator":
                     return self.json(200, {"configured": operator is not None and commands is not None,
-                                           "authorized": self.operator_ok()})
+                                           "authorized": self.operator_ok(),
+                                           "proposalLoop": bool(proposals is not None and proposals.enabled)})
                 if path == "/api/commands" or path.startswith("/api/commands/"):
                     return self.commands_get(path)
                 if path == "/api/proposals" or path.startswith("/api/proposals/"):

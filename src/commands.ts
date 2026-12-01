@@ -25,7 +25,7 @@ async function send<T>(path: string, body?: unknown): Promise<T> {
   return data as T;
 }
 export const commandApi = {
-  operator: () => send<{ configured: boolean; authorized: boolean }>('/api/operator'),
+  operator: () => send<{ configured: boolean; authorized: boolean; proposalLoop?: boolean }>('/api/operator'),
   unlock: (passcode: string) => send<{ authorized: boolean }>('/api/operator/login', { passcode }),
   list: (project: string) => send<{ commands: ResearchCommand[] }>(`/api/commands?project=${encodeURIComponent(project)}`),
   detail: (id: string) => send<ResearchCommand>(`/api/commands/${id}`),
