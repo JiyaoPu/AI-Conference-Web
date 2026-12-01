@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 import settings  # loads .env first
 import commands as commands_mod
 import password_gate
+import proposals as proposals_mod
 import research
 
 HOST = "127.0.0.1"  # always loopback; publish through a tunnel or reverse proxy
@@ -420,7 +421,8 @@ def handler_for(store: Store, static_root: Path | str | None = None, access: Acc
                 public_host: str | None = None, gate: "password_gate.PasswordGate | None" = None,
                 commands: "commands_mod.CommandStore | None" = None,
                 operator: "password_gate.PasswordGate | None" = None,
-                watch: dict | None = None):
+                watch: dict | None = None,
+                proposals: "proposals_mod.ProposalProxy | None" = None):
     watch = watch or {}
     static_root = Path(static_root if static_root is not None else store.static_root).resolve()
 
@@ -492,6 +494,8 @@ def handler_for(store: Store, static_root: Path | str | None = None, access: Acc
                                            "authorized": self.operator_ok()})
                 if path == "/api/commands" or path.startswith("/api/commands/"):
                     return self.commands_get(path)
+                if path == "/api/proposals" or path.startswith("/api/proposals/"):
+                    return self.proposals_get(path)
                 if path == "/api/capabilities":
                     return self.json(200, capabilities(store))
                 if path == "/api/live/catalog":
@@ -586,6 +590,58 @@ def handler_for(store: Store, static_root: Path | str | None = None, access: Acc
             except commands_mod.CommandError as exc:
                 return self.json(exc.status, {"error": str(exc)})
             return self.json(404, {"error": "Not found"})
+
+        def proposals_get(self, path):
+            if proposals is None or not proposals.enabled:
+                return self.json(503, {"error": "Proposal Loop service is not enabled on this gateway"})
+            query = parse_qs(urlsplit(self.path).query)
+            project_id = (query.get("project") or [""])[0]
+            parts = [p for p in path.strip("/").split("/") if p]
+            try:
+                if parts == ["api", "proposals"]:
+                    status, body, mime = proposals.list_proposals(project_id)
+                    return self.send(status, body, mime)
+                if len(parts) == 3 and parts[:2] == ["api", "proposals"]:
+                    status, body, mime = proposals.get_proposal(project_id, parts[2])
+                    return self.send(status, body, mime)
+                if len(parts) == 4 and parts[:2] == ["api", "proposals"] and parts[3] == "original":
+                    status, body, mime = proposals.get_original(project_id, parts[2])
+                    return self.send(status, body, mime)
+                if len(parts) == 5 and parts[:2] == ["api", "proposals"] and parts[3] == "page":
+                    status, body, mime = proposals.get_page(project_id, parts[2], parts[4])
+                    return self.send(status, body, mime)
+            except proposals_mod.ProposalProxyError as exc:
+                return self.json(exc.status, {"error": str(exc)})
+            return self.json(404, {"error": "Not found"})
+
+        def proposals_post(self, path):
+            if self.headers.get("X-AIConf-Request") != "1":
+                raise proposals_mod.ProposalProxyError(403, "Missing request header")
+            origin = self.headers.get("Origin")
+            if origin and urlsplit(origin).hostname != urlsplit("//" + self.headers.get("Host", "")).hostname:
+                raise proposals_mod.ProposalProxyError(403, "Cross-origin request refused")
+            if proposals is None or not proposals.enabled:
+                raise proposals_mod.ProposalProxyError(503, "Proposal Loop service is not enabled on this gateway")
+            if operator is not None and not self.operator_ok():
+                raise proposals_mod.ProposalProxyError(403, "Operator authorization required to modify proposals")
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                body = self.read_json(limit=20_000_000)
+            except commands_mod.CommandError as exc:
+                raise proposals_mod.ProposalProxyError(exc.status, str(exc)) from exc
+            project_id = (query.get("project") or [str(body.get("project") or "")])[0]
+            parts = [p for p in path.strip("/").split("/") if p]
+            if parts == ["api", "proposals"]:
+                status, resp_body, mime = proposals.create_proposal(project_id, body)
+                if 200 <= status < 300:
+                    store.invalidate()
+                return self.send(status, resp_body, mime)
+            if len(parts) == 4 and parts[:2] == ["api", "proposals"] and parts[3] == "decision":
+                status, resp_body, mime = proposals.apply_decision(project_id, parts[2], body)
+                if 200 <= status < 300:
+                    store.invalidate()
+                return self.send(status, resp_body, mime)
+            raise proposals_mod.ProposalProxyError(404, "Not found")
 
         def stream(self, project):
             """Server-sent events: command updates and research-record changes for one project."""
@@ -693,6 +749,17 @@ def handler_for(store: Store, static_root: Path | str | None = None, access: Acc
 
         def do_POST(self):
             path = urlsplit(self.path).path
+            if path == "/api/proposals" or path.startswith("/api/proposals/"):
+                if not self.host_allowed():
+                    return self.json(403, {"error": "Loopback host required"})
+                if access is not None and not access.verify(self.headers):
+                    return self.json(401, {"error": "Cloudflare Access login required"})
+                if gate is not None and not gate.valid(self.headers):
+                    return self.json(401, {"error": "Password required. Reload the page to sign in."})
+                try:
+                    return self.proposals_post(path)
+                except proposals_mod.ProposalProxyError as exc:
+                    return self.json(exc.status, {"error": str(exc)})
             if path == "/api/operator/login" or path == "/api/commands" or path.startswith("/api/commands/"):
                 if not self.host_allowed():
                     return self.json(403, {"error": "Loopback host required"})
@@ -802,13 +869,21 @@ def main(argv=None):
             watch[pid] = (lambda cfg=cfg, extra=extra: commands_mod.fingerprint(
                 store.catalog.root, cfg["workspace"], extra, jobs_db))
 
+    proposal_proxy = (
+        proposals_mod.ProposalProxy(root=store.catalog.root)
+        if settings.proposal_service_url()
+        else None
+    )
+
     server = ThreadingHTTPServer((HOST, args.port), handler_for(store, access=access, public_host=args.public_host, gate=gate,
-                                                               commands=commands, operator=operator, watch=watch))
+                                                               commands=commands, operator=operator, watch=watch,
+                                                               proposals=proposal_proxy))
     server.daemon_threads = True
     print(f"AI Conference gateway: http://{HOST}:{args.port}", flush=True)
     print(f"Frontend build: {store.static_root}", flush=True)
     print(f"Real projects configured: {len(settings.projects())} · research commands: "
-          f"{'enabled' if commands else 'disabled'} · site password: {'on' if gate else 'off'}", flush=True)
+          f"{'enabled' if commands else 'disabled'} · proposal loop: "
+          f"{'enabled' if proposal_proxy else 'disabled'} · site password: {'on' if gate else 'off'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

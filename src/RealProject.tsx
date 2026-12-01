@@ -5,6 +5,7 @@ import type { Stage } from './types';
 import { assetUrl } from './api';
 import { AXES } from './demo';
 import { Card, Empty, Modal, Stat } from './ui';
+import { ProposalLoop } from './ProposalLoop';
 
 // ---------- Types: mirror the read-only gateway payload; nothing is synthesized here.
 export interface Asset { url: string; label: string }
@@ -45,9 +46,22 @@ function useText(url?: string | null) {
 }
 const art = (a?: Asset | null) => a ? assetUrl(a.url) : undefined;
 
-// ---------- Safe, minimal Markdown rendering (no HTML injection)
+// ---------- Safe, minimal Markdown rendering (no HTML injection, safe http/https links)
 function inline(text: string): ReactNode[] {
-  return text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).filter(Boolean).map((part, i) => part.startsWith('`') && part.endsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part.startsWith('**') && part.endsWith('**') ? <strong key={i}>{part.slice(2, -2)}</strong> : <span key={i}>{part.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')}</span>);
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+  return text.split(tokenRe).filter(Boolean).map((part, i) => {
+    if (part.startsWith('`') && part.endsWith('`')) return <code key={i}>{part.slice(1, -1)}</code>;
+    if (part.startsWith('**') && part.endsWith('**')) return <strong key={i}>{part.slice(2, -2)}</strong>;
+    const m = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part);
+    if (m) {
+      return (
+        <a key={i} className="md-link" href={m[2]} target="_blank" rel="noopener noreferrer">
+          {m[1]}
+        </a>
+      );
+    }
+    return <span key={i}>{part}</span>;
+  });
 }
 export function Markdown({ text }: { text: string }) {
   const out: ReactNode[] = []; const lines = text.split('\n'); let i = 0; let para: string[] = [];
@@ -94,7 +108,7 @@ export function RealWorkspace({ p, stage, navigate }: { p: RealProjectData; stag
   const openVersion = (id: string) => { setVersion(id); navigate('paper'); };
   const openReview = (id: string) => { setReview(id); navigate('review'); };
   return <>
-    <div className="notice real-notice"><ShieldCheck size={17} /><span><strong>Real research records · read only.</strong> Every value below is read from existing APD/APR files and the job database. Nothing is generated, executed or written. Missing records are shown as missing.</span></div>
+    <div className="notice real-notice"><ShieldCheck size={17} /><span>{stage === 'proposal' ? <><strong>Real research records · Proposal Loop connected.</strong> Reads live drafts, APR Merit, RQ Contract &amp; citations from the local Proposal Loop service; write actions require operator unlock.</> : <><strong>Real research records · read only.</strong> Every value below is read from existing APD/APR files and the job database. Nothing is generated, executed or written. Missing records are shown as missing.</>}</span></div>
     {p.mappingNote && <div className="notice slim">{p.mappingNote}</div>}
     {stage === 'overview' && <RealOverview p={p} navigate={navigate} openVersion={openVersion} openReview={openReview} />}
     {stage === 'proposal' && <RealProposal p={p} open={setDoc} />}
@@ -131,11 +145,46 @@ function RealOverview({ p, navigate, openVersion, openReview }: { p: RealProject
 }
 
 function RealProposal({ p, open }: { p: RealProjectData; open: (d: RDoc) => void }) {
+  const [fallbackOnly, setFallbackOnly] = useState(false);
+  const [hasLoopDraft, setHasLoopDraft] = useState(true);
   const { text, error, loading } = useText(art(p.proposal));
+
+  useEffect(() => {
+    setFallbackOnly(false);
+    setHasLoopDraft(true);
+  }, [p.id]);
+
   return <>
+    <ProposalLoop
+      project={p}
+      onFallbackOnly={() => setFallbackOnly(true)}
+      onHasDraftChange={setHasLoopDraft}
+    />
+    {(fallbackOnly || !hasLoopDraft) && (
+      <Card>
+        <div className="section-heading">
+          <div>
+            <span className="eyebrow">RESEARCH PROPOSAL {p.proposalVersion.toUpperCase()}</span>
+            <h3>{p.proposal?.label ?? 'Proposal not registered'}</h3>
+          </div>
+          <Source asset={p.proposal}>Raw file</Source>
+        </div>
+        {loading && <div className="loading-state" role="status">Reading proposal…</div>}
+        {error && <div className="error-box" role="alert">{error}</div>}
+        {text !== undefined && <div className="document-scroll tall"><Markdown text={text} /></div>}
+        {!p.proposal && <Empty title="No proposal file registered" description="The registry does not point to a proposal for this project." />}
+      </Card>
+    )}
     <div className="two-columns proposal-real">
-      <Card><div className="section-heading"><div><span className="eyebrow">RESEARCH PROPOSAL {p.proposalVersion.toUpperCase()}</span><h3>{p.proposal?.label ?? 'Proposal not registered'}</h3></div><Source asset={p.proposal}>Raw file</Source></div>{loading && <div className="loading-state" role="status">Reading proposal…</div>}{error && <div className="error-box" role="alert">{error}</div>}{text !== undefined && <div className="document-scroll tall"><Markdown text={text} /></div>}{!p.proposal && <Empty title="No proposal file registered" description="The registry does not point to a proposal for this project." />}</Card>
-      <div><Card><h3>Core innovations</h3>{p.innovations.map((n, i) => <div className="live-innovation" key={n.title}><span>0{i + 1}</span><div><h4>{n.title}</h4><blockquote>{plain(n.evidence)}</blockquote><Source asset={n.source}>paper.yaml #{n.sourceIndex}</Source></div></div>)}</Card><Card><h3>Proposal iterations & program documents</h3><DocList docs={p.real?.documents.proposal} open={open} /></Card></div>
+      <Card>
+        <h3>Core innovations</h3>
+        {p.innovations.map((n, i) => <div className="live-innovation" key={n.title}><span>0{i + 1}</span><div><h4>{n.title}</h4><blockquote>{plain(n.evidence)}</blockquote><Source asset={n.source}>paper.yaml #{n.sourceIndex}</Source></div></div>)}
+        {!p.innovations.length && <p className="muted">No verified contribution mapping in <code>paper.yaml</code> yet.</p>}
+      </Card>
+      <Card>
+        <h3>Proposal iterations &amp; program documents</h3>
+        <DocList docs={p.real?.documents.proposal} open={open} />
+      </Card>
     </div>
   </>;
 }

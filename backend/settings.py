@@ -129,3 +129,8 @@ def piweb_url() -> str:
 
 def piweb_sessions() -> Path:
     return _path("AICONF_PIWEB_SESSIONS", Path.home() / ".pi" / "agent" / "sessions")
+
+
+def proposal_service_url() -> str | None:
+    raw = env("AICONF_PROPOSAL_SERVICE_URL", "")
+    return raw.rstrip("/") if raw else None
