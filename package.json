@@ -11,6 +11,7 @@
     "preview": "vite preview --host 127.0.0.1",
     "typecheck": "tsc -b",
     "serve": "python3 backend/server.py",
+    "serve:proposal": "python3 -m backend.proposal_loop",
     "sample": "python3 scripts/make_sample_research_root.py .local/sample",
     "test": "npm run test:backend && npm run test:e2e",
     "test:backend": "python3 -m unittest discover -s tests/backend -v",

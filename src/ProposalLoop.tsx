@@ -1173,7 +1173,7 @@ export function ProposalLoop({
                 <button
                   type="button"
                   disabled={isRunning || Boolean(busyAction) || needOperator}
-                  onClick={() => void runDecision('lock_phase_b')}
+                  onClick={() => void runDecision('switch_to_phase_b')}
                 >
                   <Lock size={14} /> 锁定方案进入 Phase B
                 </button>
