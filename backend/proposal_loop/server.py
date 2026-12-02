@@ -37,6 +37,7 @@ from statistics import mean
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BUNDLED_RESEARCH_LOOP_ROOT = Path(__file__).resolve().parent / "vendor"
 APR_CMD_SHIM = Path(__file__).resolve().parent / "apr_llm_cmd.py"
 APR_MERIT_MODEL = os.environ.get("APR_PROPOSAL_MODEL", "claude-opus-5-5")
 _ACTIVE_ENV_FILE: Path | None = None
@@ -64,7 +65,7 @@ def _bootstrap_env_files(explicit: str = "") -> list[Path]:
 
 
 def resolve_runtime_paths(env_file: str = "") -> dict[str, Path | None]:
-    """Resolve optional AI-Research-Loop and AutoPaperReview checkout paths without hardcoded local paths."""
+    """Resolve bundled research_loop and optional external AI-Research-Loop / AutoPaperReview paths."""
     global _ACTIVE_ENV_FILE, APR_MERIT_MODEL
     for cand in _bootstrap_env_files(env_file):
         if cand.is_file():
@@ -77,7 +78,12 @@ def resolve_runtime_paths(env_file: str = "") -> dict[str, Path | None]:
     ws = Path(ws_raw).expanduser().resolve() if ws_raw.strip() else REPO_ROOT.parent
 
     loop_raw = os.environ.get("AICONF_AI_RESEARCH_LOOP_DIR", "").strip()
-    loop_dir = Path(loop_raw).expanduser().resolve() if loop_raw else (ws / "AI-Research-Loop")
+    if loop_raw:
+        loop_dir = Path(loop_raw).expanduser().resolve()
+    elif (BUNDLED_RESEARCH_LOOP_ROOT / "research_loop").is_dir():
+        loop_dir = BUNDLED_RESEARCH_LOOP_ROOT
+    else:
+        loop_dir = ws / "AI-Research-Loop"
 
     apr_raw = os.environ.get("AICONF_APR_SRC_DIR", "").strip()
     if apr_raw:
@@ -97,6 +103,7 @@ def resolve_runtime_paths(env_file: str = "") -> dict[str, Path | None]:
     return {
         "repo_root": REPO_ROOT,
         "workspace_root": ws,
+        "bundled_research_loop_dir": BUNDLED_RESEARCH_LOOP_ROOT if (BUNDLED_RESEARCH_LOOP_ROOT / "research_loop").is_dir() else None,
         "ai_research_loop_dir": loop_dir if loop_dir.is_dir() else None,
         "apr_src_dir": apr_src if apr_src.is_dir() else None,
         "apr_cmd_shim": APR_CMD_SHIM,
@@ -2766,7 +2773,11 @@ def main(argv: list[str] | None = None) -> int:
     shim_server, shim_url = start_runtime_shim(token, base_url, api_key, args.reasoning_effort)
     registry = WorkspaceRegistry(shim_url, token, base_url=base_url, api_key=api_key, reasoning_effort=args.reasoning_effort)
     server = ReusableTCPServer((args.host, args.port), make_handler(registry))
-    print(f"[proposal-service] Listening on http://{args.host}:{args.port} (runtime shim: {shim_url})", flush=True)
+    print(
+        f"[proposal-service] Listening on http://{args.host}:{args.port} "
+        f"(runtime shim: {shim_url}, research_loop: {paths.get('ai_research_loop_dir')})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
