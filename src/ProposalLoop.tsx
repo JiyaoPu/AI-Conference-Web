@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Edit3,
   FileCheck2,
+  FlaskConical,
   GitCompare,
   Lock,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
+import { commandApi, type ResearchCommand } from './commands';
 import { diffProposalMarkdown, type DiffBlock } from './proposalDiff';
 import { Card, Empty } from './ui';
 import { Markdown, type RealProjectData } from './RealProject';
@@ -168,6 +170,16 @@ interface ProposalDetail {
     model_calls: number;
   };
   versions: ProposalVersionEntry[];
+  handoff_summary?: {
+    status?: string;
+    version?: number;
+    proposal_sha256?: string;
+    requirements_sha256?: string;
+    claims_count?: number;
+    confirmed_at?: number;
+    artifacts?: Record<string, string>;
+    autonomous_execution_authorized?: boolean;
+  } | null;
 }
 
 const AXES_ZH: Record<string, string> = {
@@ -292,10 +304,12 @@ export function ProposalLoop({
   project,
   onFallbackOnly,
   onHasDraftChange,
+  onCommandCreated,
 }: {
   project: RealProjectData;
   onFallbackOnly?: () => void;
   onHasDraftChange?: (hasDraft: boolean) => void;
+  onCommandCreated?: (cmd: ResearchCommand) => void;
 }) {
   const pid = project.id;
   const q = `project=${encodeURIComponent(pid)}`;
@@ -327,6 +341,8 @@ export function ProposalLoop({
   const [opAuthorized, setOpAuthorized] = useState(false);
   const [opPasscode, setOpPasscode] = useState('');
   const [opUnlocking, setOpUnlocking] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffCmdId, setHandoffCmdId] = useState<string | null>(null);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1198,6 +1214,84 @@ export function ProposalLoop({
               </button>
             </div>
           </Card>
+
+          {/* 7. 定稿下游交接卡片（Experiments → APD → APR） */}
+          {(detail.phase === 'finalized' || detail.ui_state === 'finalized') && (
+            <Card className="proposal-action-card">
+              <div className="section-heading">
+                <div>
+                  <span className="eyebrow">DOWNSTREAM HANDOFF · 定稿提案交接至实验与论文闭环</span>
+                  <h3>
+                    {detail.handoff_summary?.requirements_sha256
+                      ? `已生成标准校验交接包（${detail.handoff_summary.claims_count ?? 0} 条已验证 Claim）`
+                      : '定稿产物已落盘至项目工作区'}
+                  </h3>
+                  <p className="muted">
+                    包含 <code>proposal.md</code>、<code>proposal-requirements.json</code>（schema v2{' '}
+                    <code>planned_protocol</code>）、<code>execution-protocol.json</code>、
+                    <code>proposal_finalization.json</code>、<code>rq-contract.json</code>、
+                    <code>workspace-capabilities.json</code> 与 <code>HANDOFF.jsonl</code>。
+                    {detail.handoff_summary?.requirements_sha256 && (
+                      <>
+                        {' '}
+                        协议校验码 <code>{detail.handoff_summary.requirements_sha256.slice(0, 12)}</code>。
+                      </>
+                    )}
+                  </p>
+                </div>
+                <span className="tag green">HANDOFF READY</span>
+              </div>
+
+              {handoffCmdId && (
+                <div className="notice slim">
+                  <CheckCircle2 size={14} /> 已向 PiWeb 派发下游闭环指令 <code>{handoffCmdId}</code>，请在上方{' '}
+                  <strong>Research Command</strong> 卡片查看 Plan 并点击 <strong>Approve &amp; execute</strong> 启动实验与 APD/APR。
+                </div>
+              )}
+
+              <div className="button-group">
+                {opConfigured ? (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={handoffBusy || needOperator}
+                    onClick={async () => {
+                      setHandoffBusy(true);
+                      setError(null);
+                      try {
+                        const sha = detail.handoff_summary?.proposal_sha256?.slice(0, 12) ?? '';
+                        const reqSha = detail.handoff_summary?.requirements_sha256?.slice(0, 12) ?? '';
+                        const prompt = [
+                          `Execute the finalized research proposal v${detail.version} ("${detail.title}") end-to-end from the confirmed handoff package in this project workspace:`,
+                          `1. Read proposal.md (sha256 ${sha || 'latest'}), proposal-requirements.json (protocol_sha ${reqSha || 'confirmed'}), execution-protocol.json, rq-contract.json, workspace-capabilities.json, and proposal-literature.json.`,
+                          `2. Implement and run all planned experiments, baselines, controls, and ablations covering every confirmed claim in proposal-requirements.json within workspace hardware/runtime limits; export result tables/figures into paper/data/ and append a structured experiment hand-off entry to HANDOFF.jsonl.`,
+                          `3. Bootstrap/update paper/paper.yaml (and paper/idea.md) from the finalized proposal and verified experiment outputs, then run APD paper drafting (apd_write_paper) and APR review (apr_review_paper).`,
+                        ].join('\n');
+                        const cmd = await commandApi.create(pid, 'experiments', prompt);
+                        setHandoffCmdId(cmd.id);
+                        setNotice(`已派发下游实验与 APD/APR 交接指令 ${cmd.id}，等待 Plan 确认后执行。`);
+                        onCommandCreated?.(cmd);
+                      } catch (err) {
+                        setError((err as Error).message);
+                      } finally {
+                        setHandoffBusy(false);
+                      }
+                    }}
+                  >
+                    <FlaskConical size={14} />{' '}
+                    {handoffBusy
+                      ? '正在向 PiWeb 派发交接指令…'
+                      : '一键交接并启动实验 + APD/APR（PiWeb Plan → 审批 → 执行）'}
+                  </button>
+                ) : (
+                  <span className="muted">
+                    当前网关未启用 PiWeb Research Commands（需配置 <code>AICONF_OPERATOR_HASH_FILE</code> 与{' '}
+                    <code>AICONF_PIWEB_URL</code> 才可从网页派发下游执行）。
+                  </span>
+                )}
+              </div>
+            </Card>
+          )}
         </>
       )}
     </div>

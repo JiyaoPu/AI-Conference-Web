@@ -221,6 +221,182 @@ class ProposalLoopModuleTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_finalize_exports_strict_handoff_contract_and_handoff_jsonl(self):
+        """Finalizing a proposal emits strict schema-v2 planned_protocol, Service.create()-valid receipt,
+        proposal_sha256-bound literature, relative artifact paths, and idempotent HANDOFF.jsonl."""
+        from backend.proposal_loop import resolve_runtime_paths, server
+
+        resolve_runtime_paths()
+        from research_loop import proposal_handoff as ph
+        from research_loop.service import Service
+
+        proposal_md = (
+            "# Certifiable Patch-Occlusion Robustness\n\n"
+            "## Problem and Hypotheses\n"
+            "H1: Across 10 random seeds on Olivetti Faces and Digits, our patch-localized hybrid detector "
+            "achieves at least 0.90 AUROC and outperforms the holistic RBF-SVM baseline by at least 0.05 margin.\n\n"
+            "## Experimental Protocol and Controls\n"
+            "We evaluate on held-out occlusion splits using paired bootstrap 95% confidence intervals across 10 seeds. "
+            "Strongest baselines include holistic RBF-SVM and patch-mean ablation without localization.\n\n"
+            "## Falsification and Stop Conditions\n"
+            "This claim is falsified if clean accuracy degrades by more than 0.02 below holistic RBF-SVM or AUROC falls below 0.85.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "proj"
+            ws.mkdir(parents=True)
+            reg = server.WorkspaceRegistry(
+                "http://127.0.0.1:9",
+                "tok",
+                base_url="http://127.0.0.1:9/v1",
+                api_key="dummy-key",
+            )
+            _, svc = reg.get_service(str(ws))
+            import base64
+
+            created = svc.proposals.create(
+                {
+                    "title": "Certifiable Patch-Occlusion Robustness",
+                    "filename": "proposal.md",
+                    "purpose": "original_research",
+                    "content_base64": base64.b64encode(proposal_md.encode("utf-8")).decode("ascii"),
+                }
+            )
+            draft_id = created["id"]
+
+            detail = reg.apply_decision(str(ws), draft_id, {"action": "finalize", "allow_human_freeze": True})
+            self.assertEqual(detail["ui_state"], "finalized")
+            self.assertIsNotNone(detail.get("handoff_summary"))
+
+            # 1. proposal-requirements.json strictly passes proposal_handoff.validate_packet(confirmed=True)
+            prop_text = (ws / "proposal.md").read_text(encoding="utf-8")
+            req_pkt = json.loads((ws / "proposal-requirements.json").read_text(encoding="utf-8"))
+            self.assertEqual(req_pkt["kind"], "planned_protocol")
+            self.assertEqual(req_pkt["status"], "confirmed")
+            self.assertEqual(req_pkt["schema_version"], ph.SCHEMA_VERSION)
+            validated = ph.validate_packet(req_pkt, prop_text, confirmed=True)
+            self.assertGreaterEqual(len(validated["claims"]), 1)
+
+            # 2. proposal_finalization.json satisfies Service.create() receipt & uses portable relative paths
+            fin = json.loads((ws / "proposal_finalization.json").read_text(encoding="utf-8"))
+            self.assertEqual(fin["review_version"], detail["version"])
+            self.assertEqual(fin["requirements_sha256"], ph.packet_sha256(req_pkt))
+            self.assertIsInstance(fin["confirmed_at"], (int, float))
+            for k, rel_p in (fin.get("artifacts") or {}).items():
+                self.assertFalse(Path(rel_p).is_absolute(), f"Artifact {k} must be relative, got {rel_p}")
+
+            # 3. proposal-literature.json carries proposal_sha256 binding
+            lit = json.loads((ws / "proposal-literature.json").read_text(encoding="utf-8"))
+            self.assertEqual(lit.get("proposal_sha256"), fin["proposal_sha256"])
+
+            # 4. HANDOFF.jsonl has a sealed proposal_finalized record and is idempotent on re-finalize
+            handoff_lines = [
+                json.loads(line)
+                for line in (ws / "HANDOFF.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(handoff_lines), 1)
+            self.assertEqual(handoff_lines[0]["kind"], "proposal_finalized")
+            self.assertEqual(handoff_lines[0]["protocol_sha"], fin["requirements_sha256"])
+            self.assertTrue(handoff_lines[0]["seal_ok"])
+            self.assertGreaterEqual(len(handoff_lines[0]["claims"]), 1)
+
+            # Re-finalizing same content must not duplicate HANDOFF.jsonl entry
+            reg.apply_decision(str(ws), draft_id, {"action": "finalize", "allow_human_freeze": True})
+            handoff_lines_2 = [
+                json.loads(line)
+                for line in (ws / "HANDOFF.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(handoff_lines_2), 1)
+
+            # 5. End-to-end check: downstream research_loop Service.create() accepts the exact exported package
+            downstream_home = Path(tmp) / "downstream_rl"
+            downstream_svc = Service(downstream_home, pi_url="http://127.0.0.1:9", token="tok")
+            run = downstream_svc.create(
+                {
+                    "title": fin["title"],
+                    "filename": "proposal.md",
+                    "content_base64": base64.b64encode(prop_text.encode("utf-8")).decode("ascii"),
+                    "config": {"executor": "claude", "run_goal": "paper", "paper_workflow": "journal"},
+                },
+                proposal_review=fin,
+                require_review=True,
+                proposal_literature=lit,
+                proposal_requirements=req_pkt,
+            )
+            self.assertEqual(run["proposal_review"]["requirements_sha256"], fin["requirements_sha256"])
+
+    def test_commands_context_injects_finalized_handoff_package_and_unclipped_protocol(self):
+        """CommandStore.context() for stage='experiments' injects all finalized handoff files
+        and preserves proposal.md beyond the legacy 5,000-character cutoff."""
+        backend_dir = str(REPO_ROOT / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        import commands
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "runs" / "demo-proj"
+            ws.mkdir(parents=True)
+            long_body = ("Intro context sentence. " * 260) + "\n## Experimental Protocol\nUNIQUE_TAIL_PROTOCOL_MARKER_9981\n"
+            (ws / "proposal.md").write_text(long_body, encoding="utf-8")
+            (ws / "proposal_finalization.json").write_text(
+                json.dumps({"status": "finalized", "requirements_sha256": "reqsha123456"}),
+                encoding="utf-8",
+            )
+            (ws / "proposal-requirements.json").write_text(
+                json.dumps({"kind": "planned_protocol", "claims": [{"id": "claim_1", "claim": "UNIQUE_CLAIM_442"}]}),
+                encoding="utf-8",
+            )
+            (ws / "execution-protocol.json").write_text(
+                json.dumps({"strongest_baselines": ["UNIQUE_BASELINE_773"]}),
+                encoding="utf-8",
+            )
+            (ws / "rq-contract.json").write_text(
+                json.dumps({"status": "human_confirmed", "contract": {"core_rq": "UNIQUE_CORE_RQ_551"}}),
+                encoding="utf-8",
+            )
+            (ws / "workspace-capabilities.json").write_text(
+                json.dumps({"hardware": {"cpu_cores": 8, "gpu": "UNIQUE_GPU_TAG"}}),
+                encoding="utf-8",
+            )
+            (ws / "proposal-literature.json").write_text(
+                json.dumps({"proposal_sha256": "abc", "sources": [{"id": "S1", "year": 2025, "title": "UNIQUE_REF_TITLE"}]}),
+                encoding="utf-8",
+            )
+
+            projects = {"demo-proj": {"id": "demo-proj", "workspace": "runs/demo-proj"}}
+            snapshot = lambda: {
+                "projects": [
+                    {
+                        "id": "demo-proj",
+                        "name": "Demo",
+                        "title": "Demo Title",
+                        "status": "Active",
+                        "statusNote": "Ready",
+                        "proposalVersion": "v2",
+                        "proposal": {"label": "runs/demo-proj/proposal.md"},
+                        "innovations": [],
+                        "versions": [],
+                        "reviews": [],
+                        "real": {"runningJobs": [], "handoffs": [], "tables": [], "documents": {}},
+                    }
+                ]
+            }
+            store = commands.CommandStore(projects, snapshot, state_dir=root / "state" / "commands", root=root)
+            ctx = store.context("demo-proj", "experiments")
+            for marker in (
+                "UNIQUE_TAIL_PROTOCOL_MARKER_9981",
+                "reqsha123456",
+                "UNIQUE_CLAIM_442",
+                "UNIQUE_BASELINE_773",
+                "UNIQUE_CORE_RQ_551",
+                "UNIQUE_GPU_TAG",
+                "UNIQUE_REF_TITLE",
+            ):
+                self.assertIn(marker, ctx, f"Missing expected handoff marker in PiWeb Plan context: {marker}")
+
 
 if __name__ == "__main__":
     unittest.main()

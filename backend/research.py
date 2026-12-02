@@ -297,7 +297,8 @@ def enrich(catalog, snapshot: dict, root: Path) -> dict:
             summary = _cached("csv", path, _csv_summary)
             tables.append({"name": path.name, "asset": asset, "modified": _iso(path.stat().st_mtime), **summary})
         docs = cfg.get("documents", {})
-        handoffs = _handoffs(workspace / cfg["handoffs"]) if cfg.get("handoffs") else []
+        handoff_path = (workspace / cfg["handoffs"]) if cfg.get("handoffs") else (workspace / "HANDOFF.jsonl")
+        handoffs = _handoffs(handoff_path) if handoff_path.is_file() else []
         if not handoffs:
             warnings.append("No structured experiment hand-off file is registered; experiment chronology comes from the logs below.")
 

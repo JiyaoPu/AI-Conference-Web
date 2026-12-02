@@ -67,6 +67,8 @@ def _bootstrap_env_files(explicit: str = "") -> list[Path]:
 def resolve_runtime_paths(env_file: str = "") -> dict[str, Path | None]:
     """Resolve bundled research_loop and optional external AI-Research-Loop / AutoPaperReview paths."""
     global _ACTIVE_ENV_FILE, APR_MERIT_MODEL
+    if env_file:
+        _ACTIVE_ENV_FILE = None
     for cand in _bootstrap_env_files(env_file):
         if cand.is_file():
             load_env_file(cand)
@@ -628,7 +630,11 @@ class WorkspaceRegistry:
 
         review = draft.get("review") or {}
         if review:
-            lit = {"sources": review.get("sources") or [], "search": review.get("search") or {}}
+            lit = {
+                "proposal_sha256": prop_sha,
+                "sources": review.get("sources") or [],
+                "search": review.get("search") or {},
+            }
             (cwd / "proposal-literature.json").write_text(json.dumps(lit, ensure_ascii=False, indent=2), encoding="utf-8")
             if review.get("handoff") and not finalize:
                 pkt = {**review["handoff"]}
@@ -637,9 +643,27 @@ class WorkspaceRegistry:
                 (cwd / "proposal-requirements.json").write_text(json.dumps(pkt, ensure_ascii=False, indent=2), encoding="utf-8")
 
         if finalize:
+            from datetime import datetime, timezone
+            from research_loop import proposal_handoff as ph
+            from research_loop import proposal_preflight as preflight_mod
+
             meta = self._load_meta(cwd, draft["id"])
             apr_by_sha = meta.get("apr_by_sha") or {}
             apr_cur = apr_by_sha.get(prop_sha) or draft.get("apr_merit")
+            confirmed_ts = time.time()
+
+            # 0. Ensure proposal-literature.json always carries proposal_sha256 binding
+            lit_path = cwd / "proposal-literature.json"
+            lit_sources = list(review.get("sources") or [])
+            lit_search = dict(review.get("search") or {})
+            if not lit_sources:
+                lit_sources = self._load_lit_registry(cwd)
+            lit_payload = {
+                "proposal_sha256": prop_sha,
+                "sources": lit_sources,
+                "search": lit_search,
+            }
+            lit_path.write_text(json.dumps(lit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
             # 1. Always write workspace-capabilities.json
             caps = pae.detect_workspace_capabilities(cwd)
@@ -656,8 +680,7 @@ class WorkspaceRegistry:
                 except Exception:
                     exec_proto = {}
             if not exec_proto and isinstance(meta.get("execution_protocol"), dict) and meta["execution_protocol"].get("draft_id") == draft["id"]:
-                exec_proto = meta["execution_protocol"]
-                proto_path.write_text(json.dumps(exec_proto, ensure_ascii=False, indent=2), encoding="utf-8")
+                exec_proto = dict(meta["execution_protocol"])
             if not exec_proto:
                 # Fallback to saved Phase A candidate protocol in meta/revision_cycle if present
                 cand_proto = (draft.get("revision_cycle") or {}).get("candidate_execution_protocol")
@@ -670,9 +693,9 @@ class WorkspaceRegistry:
                     phase_b_review=review,
                     apr_protected=bool((meta.get("phase_b_guard") or {}).get("apr_protected")),
                 )
-                proto_path.write_text(json.dumps(exec_proto, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # 3. ALWAYS export confirmed proposal-requirements.json (never missing due to legacy 0-blocker gate!)
+            # 3. ALWAYS export a strict schema-v2 `planned_protocol` proposal-requirements.json
+            #    guaranteed to pass `proposal_handoff.validate_packet(req_pkt, cur_text, confirmed=True)`.
             req_pkt = pae.build_confirmed_requirements_packet(
                 draft_id=draft["id"],
                 title=draft.get("title", "Untitled Proposal"),
@@ -681,39 +704,75 @@ class WorkspaceRegistry:
                 apr_merit=apr_cur,
                 existing_handoff=review.get("handoff"),
                 capabilities=caps,
+                proposal_text=cur_text,
             )
+            ph.validate_packet(req_pkt, cur_text, confirmed=True)
+            requirements_sha256 = ph.packet_sha256(req_pkt)
             (cwd / "proposal-requirements.json").write_text(json.dumps(req_pkt, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # 4. Write unified, APR-first proposal_finalization.json (clearing legacy feasibility blocker confusion)
-            summary = {
+            # Attach rich Phase A/B metadata onto execution-protocol.json (never mutating req_pkt!)
+            apr_summary = {
+                "review_4dim_mean": ((apr_cur or {}).get("review_4dim") or {}).get("mean"),
+                "review_4dim_scores": ((apr_cur or {}).get("review_4dim") or {}).get("scores"),
+                "conditional_priority": (apr_cur or {}).get("conditional_priority"),
+                "holistic": ((apr_cur or {}).get("seats") or {}).get("holistic"),
+                "seats": (apr_cur or {}).get("seats"),
+                "composite_j": (apr_cur or {}).get("composite_j"),
+                "axes": (apr_cur or {}).get("axes"),
+                "strength": (apr_cur or {}).get("strength"),
+                "objection": (apr_cur or {}).get("objection"),
+            } if apr_cur else None
+            exec_proto = {
+                **exec_proto,
+                "draft_id": draft["id"],
+                "version": v,
+                "proposal_sha256": prop_sha,
+                "requirements_sha256": requirements_sha256,
+                "hardware_summary": caps.get("hardware") or {},
+                "apr_proposal_review": apr_summary,
+            }
+            proto_path.write_text(json.dumps(exec_proto, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Optional preflight receipt (only attach when valid so Service.create() verification stays green)
+            preflight_sha256: str | None = None
+            dev_preflight: dict[str, Any] | None = None
+            raw_preflight = review.get("preflight")
+            if isinstance(raw_preflight, dict):
+                computed_pf = preflight_mod.receipt(draft, review)
+                if computed_pf:
+                    preflight_sha256 = computed_pf
+                    dev_preflight = raw_preflight
+
+            # 4. Write unified proposal_finalization.json (compatible with BOTH Service.create() receipt and UI v2)
+            rel_artifacts: dict[str, str] = {
+                "proposal_md": "proposal.md",
+                "execution_protocol": "execution-protocol.json",
+                "proposal_requirements": "proposal-requirements.json",
+                "workspace_capabilities": "workspace-capabilities.json",
+                "proposal_literature": "proposal-literature.json",
+                "handoff_log": "HANDOFF.jsonl",
+            }
+            if (cwd / "proposal_apr_review.json").is_file():
+                rel_artifacts["proposal_apr_review"] = "proposal_apr_review.json"
+            if (cwd / "rq-contract.json").is_file():
+                rel_artifacts["rq_contract"] = "rq-contract.json"
+
+            summary: dict[str, Any] = {
                 "schema_version": 2,
                 "draft_id": draft["id"],
                 "title": draft["title"],
                 "version": draft["version"],
+                "review_version": draft["version"],
                 "phase": meta.get("phase") or "phase_a_elevation",
                 "status": "finalized",
                 "autonomous_execution_authorized": True,
                 "proposal_sha256": prop_sha,
-                "finalized_at": time.time(),
-                "apr_proposal_review": {
-                    "review_4dim_mean": ((apr_cur or {}).get("review_4dim") or {}).get("mean"),
-                    "review_4dim_scores": ((apr_cur or {}).get("review_4dim") or {}).get("scores"),
-                    "conditional_priority": (apr_cur or {}).get("conditional_priority"),
-                    "holistic": ((apr_cur or {}).get("seats") or {}).get("holistic"),
-                    "seats": (apr_cur or {}).get("seats"),
-                    "composite_j": (apr_cur or {}).get("composite_j"),
-                    "axes": (apr_cur or {}).get("axes"),
-                    "strength": (apr_cur or {}).get("strength"),
-                    "objection": (apr_cur or {}).get("objection"),
-                } if apr_cur else None,
-                "artifacts": {
-                    "proposal_md": str(cwd / "proposal.md"),
-                    "execution_protocol": str(proto_path),
-                    "proposal_requirements": str(cwd / "proposal-requirements.json"),
-                    "workspace_capabilities": str(cwd / "workspace-capabilities.json"),
-                    "proposal_literature": str(cwd / "proposal-literature.json"),
-                    "proposal_apr_review": str(cwd / "proposal_apr_review.json"),
-                },
+                "requirements_sha256": requirements_sha256,
+                "claims_count": len(req_pkt.get("claims") or []),
+                "confirmed_at": confirmed_ts,
+                "finalized_at": confirmed_ts,
+                "apr_proposal_review": apr_summary,
+                "artifacts": rel_artifacts,
                 "finalization": draft.get("finalization") or meta.get("human_finalization"),
                 "legacy_phase_b_snapshot": {
                     "note": "Informational Phase B audit snapshot only; superseded by autonomous_execution_authorized=true for local execution.",
@@ -721,7 +780,44 @@ class WorkspaceRegistry:
                     "apr_non_regression_protected": bool((meta.get("phase_b_guard") or {}).get("apr_protected")),
                 },
             }
+            if preflight_sha256 and dev_preflight is not None:
+                summary["preflight_sha256"] = preflight_sha256
+                summary["development_preflight"] = dev_preflight
             (cwd / "proposal_finalization.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 5. Append an idempotent `proposal_finalized` record to HANDOFF.jsonl for downstream tracking & dashboard
+            handoff_log = cwd / "HANDOFF.jsonl"
+            existing_entries: list[dict[str, Any]] = []
+            if handoff_log.is_file():
+                for line in handoff_log.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            existing_entries.append(row)
+                    except ValueError:
+                        continue
+            prev_prop = [r for r in existing_entries if r.get("kind") == "proposal_finalized"]
+            already_recorded = bool(prev_prop and prev_prop[-1].get("protocol_sha") == requirements_sha256)
+            if not already_recorded:
+                apr_bits = []
+                if apr_summary and apr_summary.get("composite_j") is not None:
+                    apr_bits.append(f"J={apr_summary['composite_j']:.3f}")
+                if apr_summary and apr_summary.get("review_4dim_mean") is not None:
+                    apr_bits.append(f"4-dim={apr_summary['review_4dim_mean']:.2f}/5")
+                apr_note = f" ({', '.join(apr_bits)})" if apr_bits else ""
+                handoff_entry = {
+                    "ts": datetime.fromtimestamp(confirmed_ts, tz=timezone.utc).isoformat(timespec="seconds"),
+                    "identity": f"proposal-v{v}-{prop_sha[:8]}",
+                    "kind": "proposal_finalized",
+                    "protocol_sha": requirements_sha256,
+                    "seal_ok": True,
+                    "summary": f"Finalized proposal v{v}: {draft.get('title', 'Untitled Proposal')}{apr_note}; {len(req_pkt.get('claims') or [])} verified claims ready for downstream execution.",
+                    "claims": [c.get("id") for c in (req_pkt.get("claims") or []) if c.get("id")],
+                    "export": rel_artifacts,
+                    "supersedes": prev_prop[-1].get("identity") if prev_prop else None,
+                }
+                with handoff_log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(handoff_entry, ensure_ascii=False) + "\n")
 
     def _ensure_apr_merit(self, cwd: Path, draft_id: str, text: str) -> dict[str, Any] | None:
         raw = (text or "").strip()
@@ -1124,6 +1220,28 @@ class WorkspaceRegistry:
             } if review else None,
             "versions": versions,
             "human_history": meta.get("human_history") or [],
+            "handoff_summary": self._read_handoff_summary(cwd, draft_id),
+        }
+
+    def _read_handoff_summary(self, cwd: Path, draft_id: str) -> dict[str, Any] | None:
+        fin_path = cwd / "proposal_finalization.json"
+        if not fin_path.is_file():
+            return None
+        try:
+            fin = json.loads(fin_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(fin, dict) or fin.get("draft_id") != draft_id:
+            return None
+        return {
+            "status": fin.get("status"),
+            "version": fin.get("review_version") or fin.get("version"),
+            "proposal_sha256": fin.get("proposal_sha256"),
+            "requirements_sha256": fin.get("requirements_sha256"),
+            "claims_count": fin.get("claims_count"),
+            "confirmed_at": fin.get("confirmed_at") or fin.get("finalized_at"),
+            "artifacts": fin.get("artifacts") or {},
+            "autonomous_execution_authorized": bool(fin.get("autonomous_execution_authorized")),
         }
 
     def _schedule_background_apr_eval(self, cwd: Path, svc: Any, draft_id: str, text: str) -> None:

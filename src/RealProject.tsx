@@ -6,6 +6,7 @@ import { assetUrl } from './api';
 import { AXES } from './demo';
 import { Card, Empty, Modal, Stat } from './ui';
 import { ProposalLoop } from './ProposalLoop';
+import type { ResearchCommand } from './commands';
 
 // ---------- Types: mirror the read-only gateway payload; nothing is synthesized here.
 export interface Asset { url: string; label: string }
@@ -101,7 +102,7 @@ export function RealProjectCard({ p, onOpen }: { p: RealProjectData; onOpen: () 
 }
 
 // ---------- Workspace
-export function RealWorkspace({ p, stage, navigate }: { p: RealProjectData; stage: Stage; navigate: (s: Stage) => void }) {
+export function RealWorkspace({ p, stage, navigate, onCommandCreated }: { p: RealProjectData; stage: Stage; navigate: (s: Stage) => void; onCommandCreated?: (cmd: ResearchCommand) => void }) {
   const [doc, setDoc] = useState<RDoc | null>(null);
   const [version, setVersion] = useState<string>(latestBuild(p)?.id ?? '');
   const [review, setReview] = useState<string>(scored(p).at(-1)?.id ?? p.reviews.at(-1)?.id ?? '');
@@ -111,7 +112,7 @@ export function RealWorkspace({ p, stage, navigate }: { p: RealProjectData; stag
     <div className="notice real-notice"><ShieldCheck size={17} /><span>{stage === 'proposal' ? <><strong>Real research records · Proposal Loop connected.</strong> Reads live drafts, APR Merit, RQ Contract &amp; citations from the local Proposal Loop service; write actions require operator unlock.</> : <><strong>Real research records · read only.</strong> Every value below is read from existing APD/APR files and the job database. Nothing is generated, executed or written. Missing records are shown as missing.</>}</span></div>
     {p.mappingNote && <div className="notice slim">{p.mappingNote}</div>}
     {stage === 'overview' && <RealOverview p={p} navigate={navigate} openVersion={openVersion} openReview={openReview} />}
-    {stage === 'proposal' && <RealProposal p={p} open={setDoc} />}
+    {stage === 'proposal' && <RealProposal p={p} open={setDoc} onCommandCreated={onCommandCreated} />}
     {stage === 'experiments' && <RealExperiments p={p} open={setDoc} />}
     {(stage === 'paper' || stage === 'final') && <RealPaper p={p} selected={stage === 'final' ? latestBuild(p)?.id ?? '' : version} setSelected={setVersion} final={stage === 'final'} openReview={openReview} open={setDoc} />}
     {stage === 'review' && <RealReview p={p} selected={review} setSelected={setReview} openVersion={openVersion} />}
@@ -144,7 +145,7 @@ function RealOverview({ p, navigate, openVersion, openReview }: { p: RealProject
   </>;
 }
 
-function RealProposal({ p, open }: { p: RealProjectData; open: (d: RDoc) => void }) {
+function RealProposal({ p, open, onCommandCreated }: { p: RealProjectData; open: (d: RDoc) => void; onCommandCreated?: (cmd: ResearchCommand) => void }) {
   const [fallbackOnly, setFallbackOnly] = useState(false);
   const [hasLoopDraft, setHasLoopDraft] = useState(true);
   const { text, error, loading } = useText(art(p.proposal));
@@ -159,6 +160,7 @@ function RealProposal({ p, open }: { p: RealProjectData; open: (d: RDoc) => void
       project={p}
       onFallbackOnly={() => setFallbackOnly(true)}
       onHasDraftChange={setHasLoopDraft}
+      onCommandCreated={onCommandCreated}
     />
     {(fallbackOnly || !hasLoopDraft) && (
       <Card>

@@ -315,6 +315,10 @@ Hard rules
 - Never delete, overwrite or rewrite historical records, archived versions, reviews or experiment logs.
 - The research project lives in {workspace} (your working folder is separate). Read its control files
   there first (LOOP_CONTROL.md, AGENTS.md, WRITE_HOLD, EXP_PAUSE) and pass absolute project paths to tools.
+- When a finalized proposal handoff package exists in {workspace} (`proposal_finalization.json`,
+  `proposal-requirements.json`, `execution-protocol.json`, `rq-contract.json`, `workspace-capabilities.json`),
+  follow its confirmed claims, baselines, falsification rules and hardware constraints, and record completed
+  experiment hand-offs in `{workspace}/HANDOFF.jsonl` (and `paper/paper.yaml` / `paper/data/*.csv` for APD/APR).
 - Put new files you create for this command in {outputs} unless the approved plan names another path.
 - Finish with a short report: what was done, created files (absolute paths), APD/APR/Gemcp job ids,
   and anything still pending.
@@ -410,9 +414,59 @@ class CommandStore:
             out.append(f"- {f.get('id')} [{f.get('severity')}, {f.get('disposition')}, {f.get('location')}] {title} — required: {_clip(str(action or ''), 300)}")
         return out
 
+    def _workspace_dir(self, pid: str) -> Path | None:
+        cfg = self.projects.get(pid) or {}
+        rel = cfg.get("workspace")
+        if not rel:
+            return None
+        try:
+            ws = (self.root / rel).resolve()
+            root = self.root.resolve()
+            if not ws.is_relative_to(root) or not ws.is_dir():
+                return None
+            return ws
+        except OSError:
+            return None
+
+    def _read_ws_file(self, workspace: Path | None, rel_path: str, limit: int) -> str | None:
+        if workspace is None:
+            return None
+        try:
+            path = (workspace / rel_path).resolve()
+            if not path.is_relative_to(workspace) or not path.is_file():
+                return None
+            return _clip(path.read_text(encoding="utf-8", errors="replace"), limit)
+        except OSError:
+            return None
+
+    def _read_ws_literature_brief(self, workspace: Path | None, limit: int = 4000) -> str | None:
+        if workspace is None:
+            return None
+        try:
+            path = (workspace / "proposal-literature.json").resolve()
+            if not path.is_relative_to(workspace) or not path.is_file():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        sources = data.get("sources") if isinstance(data, dict) else None
+        if not isinstance(sources, list) or not sources:
+            return None
+        lines = [f"proposal_sha256: {data.get('proposal_sha256') or 'unrecorded'} · {len(sources)} verified references"]
+        for s in sources[:30]:
+            if not isinstance(s, dict):
+                continue
+            sid = s.get("id") or ""
+            year = s.get("year") or ""
+            title = str(s.get("title") or "").strip()
+            url = str(s.get("url") or "").strip()
+            lines.append(f"- [{sid}] ({year}) {title}" + (f" — {url}" if url else ""))
+        return _clip("\n".join(lines), limit)
+
     def context(self, pid: str, stage: str) -> str:
         p = self._project(pid)
         real = p.get("real") or {}
+        workspace = self._workspace_dir(pid)
         parts = [f"# Project {p.get('name')} — {p.get('title')}",
                  f"Status marker: {p.get('status')} ({p.get('statusNote')}). Running jobs: "
                  + (", ".join(f"{j['kind']} {j['request']}" for j in real.get("runningJobs", [])) or "none"),
@@ -421,9 +475,26 @@ class CommandStore:
         parts.append("## Core contributions (paper.yaml)\n" + "\n".join(
             f"- {i.get('title')}: {i.get('evidence') if isinstance(i.get('evidence'), str) else (i.get('evidence') or {}).get('primary', '')}"
             for i in p.get("innovations", [])))
-        proposal_limit = 16000 if stage in {"proposal", "general"} else 5000
+        proposal_limit = 20000 if stage in {"proposal", "experiments", "general"} else 8000
         parts.append(f"## Research proposal {p.get('proposalVersion')} (source: {(p.get('proposal') or {}).get('label')})\n"
                      + self._read(p.get("proposal"), proposal_limit))
+
+        # Inject finalized Proposal Loop handoff package so PiWeb Plan (no tools) sees the exact downstream contract.
+        if workspace is not None and stage in {"proposal", "experiments", "paper", "general"}:
+            handoff_specs = [
+                ("proposal_finalization.json", "Finalized proposal receipt (proposal_finalization.json)", 4000),
+                ("proposal-requirements.json", "Confirmed protocol requirements (proposal-requirements.json)", 9000 if stage == "experiments" else 5000),
+                ("execution-protocol.json", "Execution protocol, baselines & falsification rules (execution-protocol.json)", 8000 if stage == "experiments" else 4000),
+                ("rq-contract.json", "Locked Research Question Contract (rq-contract.json)", 4000),
+                ("workspace-capabilities.json", "Workspace hardware & software capabilities (workspace-capabilities.json)", 3000),
+            ]
+            for fname, heading, lim in handoff_specs:
+                content = self._read_ws_file(workspace, fname, lim)
+                if content:
+                    parts.append(f"## {heading}\n```json\n{content}\n```")
+            lit_brief = self._read_ws_literature_brief(workspace, 4000)
+            if lit_brief:
+                parts.append(f"## Verified proposal literature registry (proposal-literature.json)\n{lit_brief}")
         versions = sorted(p.get("versions", []), key=lambda v: v.get("date") or "")[-5:]
         parts.append("## Latest APD builds\n" + "\n".join(
             f"- {v['id']} · {v.get('date')} · {v.get('kind')} · pages {v.get('pages')} · inputs: {'; '.join(v.get('reasons') or []) or 'none recorded'}"
