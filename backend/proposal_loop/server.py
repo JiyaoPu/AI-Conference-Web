@@ -694,8 +694,10 @@ class WorkspaceRegistry:
                     apr_protected=bool((meta.get("phase_b_guard") or {}).get("apr_protected")),
                 )
 
-            # 3. ALWAYS export a strict schema-v2 `planned_protocol` proposal-requirements.json
-            #    guaranteed to pass `proposal_handoff.validate_packet(req_pkt, cur_text, confirmed=True)`.
+            # 3. Export schema-v2 `planned_protocol` proposal-requirements.json honestly.
+            #    Only mark `status == "confirmed"` & executable when every required protocol
+            #    field has grounded excerpts and zero unresolved gaps; otherwise freeze as
+            #    `status == "candidate"` with autonomous_execution_authorized=False.
             req_pkt = pae.build_confirmed_requirements_packet(
                 draft_id=draft["id"],
                 title=draft.get("title", "Untitled Proposal"),
@@ -706,7 +708,25 @@ class WorkspaceRegistry:
                 capabilities=caps,
                 proposal_text=cur_text,
             )
-            ph.validate_packet(req_pkt, cur_text, confirmed=True)
+            is_executable = False
+            if req_pkt.get("status") == "confirmed":
+                try:
+                    ph.validate_packet(req_pkt, cur_text, confirmed=True)
+                    is_executable = True
+                except ValueError:
+                    req_pkt = {**req_pkt, "status": "candidate"}
+                    ph.validate_packet(req_pkt, cur_text, confirmed=False)
+            else:
+                ph.validate_packet(req_pkt, cur_text, confirmed=False)
+            unresolved_claims = [
+                {
+                    "id": str(row.get("id") or ""),
+                    "claim_type": str(row.get("claim_type") or ""),
+                    "missing_fields": list(ph.missing_fields(row)),
+                    "gap": str(row.get("gap") or "").strip(),
+                }
+                for row in ph.unresolved_claims(req_pkt)
+            ]
             requirements_sha256 = ph.packet_sha256(req_pkt)
             (cwd / "proposal-requirements.json").write_text(json.dumps(req_pkt, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -728,6 +748,7 @@ class WorkspaceRegistry:
                 "version": v,
                 "proposal_sha256": prop_sha,
                 "requirements_sha256": requirements_sha256,
+                "requirements_status": req_pkt.get("status"),
                 "hardware_summary": caps.get("hardware") or {},
                 "apr_proposal_review": apr_summary,
             }
@@ -757,6 +778,13 @@ class WorkspaceRegistry:
             if (cwd / "rq-contract.json").is_file():
                 rel_artifacts["rq_contract"] = "rq-contract.json"
 
+            fin_record = draft.get("finalization") or meta.get("human_finalization")
+            if isinstance(fin_record, dict):
+                fin_record = {**fin_record, "autonomous_execution_authorized": is_executable}
+                if meta.get("human_finalization") is not None:
+                    meta["human_finalization"] = fin_record
+                    self._save_meta(cwd, draft["id"], meta)
+
             summary: dict[str, Any] = {
                 "schema_version": 2,
                 "draft_id": draft["id"],
@@ -765,7 +793,10 @@ class WorkspaceRegistry:
                 "review_version": draft["version"],
                 "phase": meta.get("phase") or "phase_a_elevation",
                 "status": "finalized",
-                "autonomous_execution_authorized": True,
+                "handoff_status": "ready" if is_executable else "frozen_incomplete",
+                "autonomous_execution_authorized": is_executable,
+                "requirements_status": req_pkt.get("status"),
+                "unresolved_claims": unresolved_claims,
                 "proposal_sha256": prop_sha,
                 "requirements_sha256": requirements_sha256,
                 "claims_count": len(req_pkt.get("claims") or []),
@@ -773,9 +804,13 @@ class WorkspaceRegistry:
                 "finalized_at": confirmed_ts,
                 "apr_proposal_review": apr_summary,
                 "artifacts": rel_artifacts,
-                "finalization": draft.get("finalization") or meta.get("human_finalization"),
+                "finalization": fin_record,
                 "legacy_phase_b_snapshot": {
-                    "note": "Informational Phase B audit snapshot only; superseded by autonomous_execution_authorized=true for local execution.",
+                    "note": (
+                        "Informational Phase B audit snapshot only; superseded by confirmed schema-v2 protocol."
+                        if is_executable
+                        else "Proposal frozen for archive; downstream execution remains blocked until protocol requirements are complete."
+                    ),
                     "scores": {d["id"]: d.get("score") for d in (review.get("dimensions") or [])} if review else None,
                     "apr_non_regression_protected": bool((meta.get("phase_b_guard") or {}).get("apr_protected")),
                 },
@@ -785,7 +820,8 @@ class WorkspaceRegistry:
                 summary["development_preflight"] = dev_preflight
             (cwd / "proposal_finalization.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # 5. Append an idempotent `proposal_finalized` record to HANDOFF.jsonl for downstream tracking & dashboard
+            # 5. Append an idempotent record to HANDOFF.jsonl for downstream tracking & dashboard.
+            #    Only mark kind="proposal_finalized" & seal_ok=True when protocol requirements are confirmed.
             handoff_log = cwd / "HANDOFF.jsonl"
             existing_entries: list[dict[str, Any]] = []
             if handoff_log.is_file():
@@ -796,8 +832,13 @@ class WorkspaceRegistry:
                             existing_entries.append(row)
                     except ValueError:
                         continue
-            prev_prop = [r for r in existing_entries if r.get("kind") == "proposal_finalized"]
-            already_recorded = bool(prev_prop and prev_prop[-1].get("protocol_sha") == requirements_sha256)
+            entry_kind = "proposal_finalized" if is_executable else "proposal_frozen"
+            prev_prop = [r for r in existing_entries if r.get("kind") == entry_kind]
+            already_recorded = bool(
+                prev_prop
+                and prev_prop[-1].get("protocol_sha") == requirements_sha256
+                and bool(prev_prop[-1].get("seal_ok")) == is_executable
+            )
             if not already_recorded:
                 apr_bits = []
                 if apr_summary and apr_summary.get("composite_j") is not None:
@@ -805,17 +846,23 @@ class WorkspaceRegistry:
                 if apr_summary and apr_summary.get("review_4dim_mean") is not None:
                     apr_bits.append(f"4-dim={apr_summary['review_4dim_mean']:.2f}/5")
                 apr_note = f" ({', '.join(apr_bits)})" if apr_bits else ""
-                handoff_entry = {
+                handoff_entry: dict[str, Any] = {
                     "ts": datetime.fromtimestamp(confirmed_ts, tz=timezone.utc).isoformat(timespec="seconds"),
                     "identity": f"proposal-v{v}-{prop_sha[:8]}",
-                    "kind": "proposal_finalized",
+                    "kind": entry_kind,
                     "protocol_sha": requirements_sha256,
-                    "seal_ok": True,
-                    "summary": f"Finalized proposal v{v}: {draft.get('title', 'Untitled Proposal')}{apr_note}; {len(req_pkt.get('claims') or [])} verified claims ready for downstream execution.",
+                    "seal_ok": is_executable,
+                    "summary": (
+                        f"Finalized proposal v{v}: {draft.get('title', 'Untitled Proposal')}{apr_note}; {len(req_pkt.get('claims') or [])} verified claims ready for downstream execution."
+                        if is_executable
+                        else f"Frozen proposal v{v} (not executable): {draft.get('title', 'Untitled Proposal')}{apr_note}; {len(unresolved_claims)} claim(s) missing grounded protocol requirements."
+                    ),
                     "claims": [c.get("id") for c in (req_pkt.get("claims") or []) if c.get("id")],
                     "export": rel_artifacts,
                     "supersedes": prev_prop[-1].get("identity") if prev_prop else None,
                 }
+                if not is_executable:
+                    handoff_entry["unresolved_claims"] = unresolved_claims
                 with handoff_log.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(handoff_entry, ensure_ascii=False) + "\n")
 
@@ -1224,25 +1271,14 @@ class WorkspaceRegistry:
         }
 
     def _read_handoff_summary(self, cwd: Path, draft_id: str) -> dict[str, Any] | None:
-        fin_path = cwd / "proposal_finalization.json"
-        if not fin_path.is_file():
-            return None
         try:
-            fin = json.loads(fin_path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-        if not isinstance(fin, dict) or fin.get("draft_id") != draft_id:
-            return None
-        return {
-            "status": fin.get("status"),
-            "version": fin.get("review_version") or fin.get("version"),
-            "proposal_sha256": fin.get("proposal_sha256"),
-            "requirements_sha256": fin.get("requirements_sha256"),
-            "claims_count": fin.get("claims_count"),
-            "confirmed_at": fin.get("confirmed_at") or fin.get("finalized_at"),
-            "artifacts": fin.get("artifacts") or {},
-            "autonomous_execution_authorized": bool(fin.get("autonomous_execution_authorized")),
-        }
+            from backend.handoff_contract import inspect_workspace_handoff
+        except ImportError:
+            backend_dir = str(Path(__file__).resolve().parents[1])
+            if backend_dir not in sys.path:
+                sys.path.insert(0, backend_dir)
+            from handoff_contract import inspect_workspace_handoff
+        return inspect_workspace_handoff(cwd, expected_draft_id=draft_id)
 
     def _schedule_background_apr_eval(self, cwd: Path, svc: Any, draft_id: str, text: str) -> None:
         raw = (text or "").strip()
@@ -2761,7 +2797,7 @@ class WorkspaceRegistry:
                     "proposal_sha256": hashlib.sha256(draft["text"].encode("utf-8")).hexdigest(),
                     "confirmed_at": time.time(),
                     "strict_gate": False,
-                    "autonomous_execution_authorized": True,
+                    "autonomous_execution_authorized": False,
                     "strict_gate_note": str(err),
                 }
             meta.setdefault("human_history", []).append({

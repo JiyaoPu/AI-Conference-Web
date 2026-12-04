@@ -200,6 +200,118 @@ class CommandFlowTests(unittest.TestCase):
             with self.assertRaises(commands.CommandError):
                 self.store.view(bad)
 
+    def _write_valid_handoff(self, ws: Path, *, draft_id: str, version: int, tag: str) -> dict:
+        from proposal_loop.vendor.research_loop import proposal_handoff as ph
+
+        proposal_text = (
+            f"# Proposal {tag}\n\n"
+            f"H1 ({tag}): Across 10 seeds on Bench-{tag}, our router achieves at least 0.90 accuracy "
+            f"and outperforms the static baseline by at least 0.05 margin.\n\n"
+            f"We evaluate on held-out splits with paired bootstrap 95% confidence intervals across 10 seeds.\n\n"
+            f"Strongest baselines include the static baseline and an uncalibrated ablation.\n\n"
+            f"This claim is falsified if accuracy falls below the static baseline or violation exceeds 0.05.\n"
+        )
+        prop_sha = ph.text_sha256(proposal_text)
+        req_pkt = {
+            "schema_version": ph.SCHEMA_VERSION,
+            "status": "confirmed",
+            "kind": "planned_protocol",
+            "proposal_sha256": prop_sha,
+            "claims": [
+                {
+                    "id": "claim_1",
+                    "claim_type": "comparative",
+                    "claim": f"H1 ({tag}): Across 10 seeds on Bench-{tag}, our router achieves at least 0.90 accuracy and outperforms the static baseline by at least 0.05 margin.",
+                    "gap": "",
+                    "test": "We evaluate on held-out splits with paired bootstrap 95% confidence intervals across 10 seeds.",
+                    "control": "Strongest baselines include the static baseline and an uncalibrated ablation.",
+                    "pass_condition": f"H1 ({tag}): Across 10 seeds on Bench-{tag}, our router achieves at least 0.90 accuracy and outperforms the static baseline by at least 0.05 margin.",
+                    "fail_condition": "This claim is falsified if accuracy falls below the static baseline or violation exceeds 0.05.",
+                    "untested_condition": "",
+                    "assumptions": "",
+                    "evidence_scope": "",
+                    "uncertainty": "",
+                }
+            ],
+        }
+        ph.validate_packet(req_pkt, proposal_text, confirmed=True)
+        req_sha = ph.packet_sha256(req_pkt)
+        (ws / "proposal.md").write_text(proposal_text, encoding="utf-8")
+        (ws / "proposal-requirements.json").write_text(json.dumps(req_pkt, indent=2), encoding="utf-8")
+        (ws / "execution-protocol.json").write_text(json.dumps({"draft_id": draft_id, "version": version}), encoding="utf-8")
+        (ws / "HANDOFF.jsonl").write_text(json.dumps({"kind": "proposal_finalized", "protocol_sha": req_sha, "seal_ok": True}) + "\n", encoding="utf-8")
+        fin = {
+            "schema_version": 2,
+            "draft_id": draft_id,
+            "title": f"Proposal {tag}",
+            "version": version,
+            "review_version": version,
+            "status": "finalized",
+            "handoff_status": "ready",
+            "autonomous_execution_authorized": True,
+            "requirements_status": "confirmed",
+            "proposal_sha256": prop_sha,
+            "requirements_sha256": req_sha,
+            "claims_count": 1,
+            "confirmed_at": 1700000000.0 + version,
+            "artifacts": {
+                "proposal_md": "proposal.md",
+                "proposal_requirements": "proposal-requirements.json",
+                "execution_protocol": "execution-protocol.json",
+                "handoff_log": "HANDOFF.jsonl",
+            },
+        }
+        (ws / "proposal_finalization.json").write_text(json.dumps(fin, indent=2), encoding="utf-8")
+        return {
+            "draft_id": draft_id,
+            "version": version,
+            "proposal_sha256": prop_sha,
+            "requirements_sha256": req_sha,
+        }
+
+    def test_handoff_version_lock_rejects_swap_or_deletion_before_approval(self):
+        ws = Path(self.tmp.name) / "root/ws"
+        fp_a = self._write_valid_handoff(ws, draft_id="draft-A", version=1, tag="A")
+
+        # 1. Create plan on version A -> locks draft_id, version, proposal_sha256, requirements_sha256
+        view = self.store.create("sample", "experiments", "Execute finalized proposal A", expected_handoff=fp_a)
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertEqual(view["handoff"]["draft_id"], "draft-A")
+        self.assertEqual(view["handoff"]["version"], 1)
+        self.assertEqual(view["handoff"]["proposal_sha256"], fp_a["proposal_sha256"])
+        self.assertEqual(view["handoff"]["requirements_sha256"], fp_a["requirements_sha256"])
+
+        block = '```aiconf-confirm\n{"summary": "Run A", "actions": ["run_exp"], "estimated_cost": "1"}\n```'
+        self.fake.finish(self.sid(view), "Plan for A\n" + block)
+        time.sleep(1.1)
+        self.assertEqual(self.store.view(view["id"])["status"], "awaiting_confirmation")
+
+        # 2. Swap workspace handoff package to version B BEFORE operator approves -> MUST reject with 409
+        self._write_valid_handoff(ws, draft_id="draft-B", version=2, tag="B")
+        with self.assertRaises(commands.CommandError) as ctx_swap:
+            self.store.decide(view["id"], True, "approve anyway", None)
+        self.assertEqual(ctx_swap.exception.status, 409)
+        self.assertIn("changed after planning", str(ctx_swap.exception))
+        self.assertEqual(len(self.fake.requests), 1)  # NO execution session sent to PiWeb
+        self.assertEqual(self.store.view(view["id"])["status"], "awaiting_confirmation")
+
+        # 3. Delete proposal-requirements.json BEFORE operator approves -> MUST also reject with 409
+        (ws / "proposal-requirements.json").unlink()
+        with self.assertRaises(commands.CommandError) as ctx_del:
+            self.store.decide(view["id"], True, "approve missing", None)
+        self.assertEqual(ctx_del.exception.status, 409)
+        self.assertEqual(len(self.fake.requests), 1)  # STILL no execution session sent
+
+        # 4. Restore exact version A -> approval succeeds and pins verified fingerprint into execution prompt
+        self._write_valid_handoff(ws, draft_id="draft-A", version=1, tag="A")
+        executing = self.store.decide(view["id"], True, "verified A", None)
+        self.assertEqual(executing["status"], "executing")
+        self.assertEqual(len(self.fake.requests), 2)
+        _, path, body = self.fake.requests[-1]
+        self.assertEqual(path, "/api/agent/new")
+        self.assertIn("draft-A", body["message"])
+        self.assertIn(fp_a["requirements_sha256"], body["message"])
+
 
 class CommandHttpTests(unittest.TestCase):
     def setUp(self):
@@ -250,6 +362,46 @@ class CommandHttpTests(unittest.TestCase):
         listing = json.loads(self.call("GET", "/api/commands?project=sample")[1])
         self.assertEqual([c["id"] for c in listing["commands"]], [cid])
         self.assertEqual(json.loads(self.call("GET", "/api/operator", headers={"Cookie": cookie})[1])["authorized"], True)
+
+    def test_http_rejects_stale_handoff_fingerprint_and_swap_on_decision(self):
+        req = {"X-AIConf-Request": "1"}
+        response, _ = self.call("POST", "/api/operator/login", {"passcode": "operator-pass"}, req)
+        cookie = response.getheader("Set-Cookie").split(";")[0]
+        auth = {**req, "Cookie": cookie}
+
+        ws = Path(self.flow.tmp.name) / "root/ws"
+        fp_a = self.flow._write_valid_handoff(ws, draft_id="draft-http-A", version=1, tag="HttpA")
+
+        # Stale handoff fingerprint supplied to POST /api/commands must return 409
+        stale_body = {
+            "project": "sample",
+            "stage": "experiments",
+            "text": "Run experiments",
+            "handoff": {**fp_a, "requirements_sha256": "0" * 64},
+        }
+        resp_stale, _ = self.call("POST", "/api/commands", stale_body, auth)
+        self.assertEqual(resp_stale.status, 409)
+        self.assertEqual(len(self.flow.fake.requests), 0)
+
+        # Valid handoff fingerprint creates Plan command (201)
+        ok_body = {"project": "sample", "stage": "experiments", "text": "Run experiments", "handoff": fp_a}
+        resp_ok, payload = self.call("POST", "/api/commands", ok_body, auth)
+        self.assertEqual(resp_ok.status, 201, payload)
+        cmd = json.loads(payload)
+        self.assertEqual(cmd["handoff"]["draft_id"], "draft-http-A")
+
+        # Finish Plan -> swap workspace to version B -> POST /decision approve must return 409
+        self.flow.fake.finish(cmd["phases"][0]["sessionId"], '```aiconf-confirm\n{"summary": "Run"}\n```')
+        time.sleep(1.1)
+        self.flow._write_valid_handoff(ws, draft_id="draft-http-B", version=2, tag="HttpB")
+        resp_approve, approve_payload = self.call(
+            "POST",
+            f"/api/commands/{cmd['id']}/decision",
+            {"decision": "approve", "note": "try stale approve"},
+            auth,
+        )
+        self.assertEqual(resp_approve.status, 409, approve_payload)
+        self.assertEqual(len(self.flow.fake.requests), 1)
 
     def test_stream_emits_command_events(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)

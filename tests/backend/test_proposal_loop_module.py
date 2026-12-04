@@ -326,6 +326,193 @@ class ProposalLoopModuleTests(unittest.TestCase):
                 proposal_requirements=req_pkt,
             )
             self.assertEqual(run["proposal_review"]["requirements_sha256"], fin["requirements_sha256"])
+            self.assertTrue(detail["handoff_summary"]["ready"])
+            self.assertEqual(detail["handoff_summary"]["status"], "ready")
+            self.assertEqual(detail["handoff_summary"]["fingerprint"]["requirements_sha256"], fin["requirements_sha256"])
+
+    def test_descriptive_protocol_missing_conditions_freezes_without_marking_executable(self):
+        """A descriptive/system-test sample lacking real test/pass/fail/uncertainty criteria may be
+        frozen for archiving, but MUST NOT be marked confirmed/ready or dispatched for execution."""
+        import base64
+
+        from backend.proposal_loop import resolve_runtime_paths, server
+
+        resolve_runtime_paths()
+        from research_loop import proposal_handoff as ph
+        from research_loop.service import Service
+
+        backend_dir = str(REPO_ROOT / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        import commands
+
+        sorting_sample = (
+            "# 排序性能测试样例\n\n"
+            "这是系统测试，不是新研究主张。\n\n"
+            "测量 Python 内置排序和归并排序在不同数组长度上的运行时间。\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "runs" / "sort-proj"
+            ws.mkdir(parents=True)
+            reg = server.WorkspaceRegistry(
+                "http://127.0.0.1:9",
+                "tok",
+                base_url="http://127.0.0.1:9/v1",
+                api_key="dummy-key",
+            )
+            _, svc = reg.get_service(str(ws))
+            created = svc.proposals.create(
+                {
+                    "title": "排序性能测试样例",
+                    "filename": "proposal.md",
+                    "purpose": "original_research",
+                    "content_base64": base64.b64encode(sorting_sample.encode("utf-8")).decode("ascii"),
+                }
+            )
+            draft_id = created["id"]
+
+            detail = reg.apply_decision(str(ws), draft_id, {"action": "finalize", "allow_human_freeze": True})
+            self.assertEqual(detail["ui_state"], "finalized")
+
+            # Frozen packet must stay status='candidate', never fabricate comparative pass/fail from disclaimer text
+            prop_text = (ws / "proposal.md").read_text(encoding="utf-8")
+            req_pkt = json.loads((ws / "proposal-requirements.json").read_text(encoding="utf-8"))
+            self.assertEqual(req_pkt["status"], "candidate")
+            for row in req_pkt["claims"]:
+                self.assertNotIn("这是系统测试，不是新研究主张", row.get("pass_condition", ""))
+                self.assertNotIn("这是系统测试，不是新研究主张", row.get("fail_condition", ""))
+                self.assertNotIn("这是系统测试，不是新研究主张", row.get("test", ""))
+            self.assertTrue(ph.unresolved_claims(req_pkt))
+            with self.assertRaises(ValueError):
+                ph.validate_packet(req_pkt, prop_text, confirmed=True)
+
+            # Finalization receipt & live handoff summary must report frozen_incomplete / ready=False
+            fin = json.loads((ws / "proposal_finalization.json").read_text(encoding="utf-8"))
+            self.assertFalse(fin["autonomous_execution_authorized"])
+            self.assertEqual(fin["handoff_status"], "frozen_incomplete")
+            self.assertEqual(fin["requirements_status"], "candidate")
+            self.assertTrue(fin["unresolved_claims"])
+
+            hs = detail["handoff_summary"]
+            self.assertFalse(hs["ready"])
+            self.assertEqual(hs["status"], "frozen_incomplete")
+            self.assertIsNone(hs["fingerprint"])
+            self.assertTrue(hs["unresolved_claims"])
+
+            # HANDOFF.jsonl must NOT record seal_ok=True
+            handoff_rows = [
+                json.loads(line)
+                for line in (ws / "HANDOFF.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(handoff_rows), 1)
+            self.assertEqual(handoff_rows[0]["kind"], "proposal_frozen")
+            self.assertFalse(handoff_rows[0]["seal_ok"])
+
+            # Downstream Service.create() must reject executing this candidate packet
+            downstream_svc = Service(root / "downstream_rl", pi_url="http://127.0.0.1:9", token="tok")
+            with self.assertRaises(ValueError):
+                downstream_svc.create(
+                    {
+                        "title": fin["title"],
+                        "filename": "proposal.md",
+                        "content_base64": base64.b64encode(prop_text.encode("utf-8")).decode("ascii"),
+                        "config": {"executor": "claude", "run_goal": "paper", "paper_workflow": "journal"},
+                    },
+                    proposal_review=fin,
+                    require_review=True,
+                    proposal_requirements=req_pkt,
+                )
+
+            # Gateway CommandStore must refuse to dispatch stage='experiments' (0 PiWeb calls)
+            fake_piweb = mock.MagicMock()
+            projects = {"sort-proj": {"id": "sort-proj", "workspace": "runs/sort-proj"}}
+            snapshot = lambda: {"projects": [{"id": "sort-proj", "versions": [], "reviews": [], "real": {}}]}
+            store = commands.CommandStore(projects, snapshot, piweb=fake_piweb, state_dir=root / "state", root=root)
+            with self.assertRaises(commands.CommandError) as ctx:
+                store.create("sort-proj", "experiments", "Run sorting experiments")
+            self.assertEqual(ctx.exception.status, 409)
+            fake_piweb.new_session.assert_not_called()
+
+    def test_missing_or_tampered_handoff_files_block_readiness_and_dispatch(self):
+        """Deleting or tampering with handoff artifacts invalidates live readiness and blocks dispatch."""
+        import base64
+
+        from backend.proposal_loop import resolve_runtime_paths, server
+
+        resolve_runtime_paths()
+        backend_dir = str(REPO_ROOT / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        import commands
+
+        valid_md = (
+            "# Robust Routing Protocol\n\n"
+            "## Hypotheses\n"
+            "H1: Across 10 random seeds on Benchmark-A, our adaptive router achieves at least 0.92 accuracy "
+            "and outperforms the static-threshold baseline by at least 0.04 margin.\n\n"
+            "## Protocol and Controls\n"
+            "We evaluate on held-out splits with paired bootstrap 95% confidence intervals across 10 seeds. "
+            "Strongest baselines include static-threshold routing and an uncalibrated ablation.\n\n"
+            "## Falsification\n"
+            "This claim is falsified if violation rate exceeds 0.05 or accuracy falls below the static-threshold baseline.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "runs" / "valid-proj"
+            ws.mkdir(parents=True)
+            reg = server.WorkspaceRegistry(
+                "http://127.0.0.1:9",
+                "tok",
+                base_url="http://127.0.0.1:9/v1",
+                api_key="dummy-key",
+            )
+            _, svc = reg.get_service(str(ws))
+            created = svc.proposals.create(
+                {
+                    "title": "Robust Routing Protocol",
+                    "filename": "proposal.md",
+                    "purpose": "original_research",
+                    "content_base64": base64.b64encode(valid_md.encode("utf-8")).decode("ascii"),
+                }
+            )
+            draft_id = created["id"]
+            detail = reg.apply_decision(str(ws), draft_id, {"action": "finalize", "allow_human_freeze": True})
+            self.assertTrue(detail["handoff_summary"]["ready"])
+
+            saved_req = (ws / "proposal-requirements.json").read_text(encoding="utf-8")
+            fake_piweb = mock.MagicMock()
+            projects = {"valid-proj": {"id": "valid-proj", "workspace": "runs/valid-proj"}}
+            snapshot = lambda: {"projects": [{"id": "valid-proj", "versions": [], "reviews": [], "real": {}}]}
+            store = commands.CommandStore(projects, snapshot, piweb=fake_piweb, state_dir=root / "state", root=root)
+
+            # 1. Delete proposal-requirements.json -> server summary must report ready=False & missing_files
+            (ws / "proposal-requirements.json").unlink()
+            after_delete = reg.get_proposal(str(ws), draft_id)
+            hs_deleted = after_delete["handoff_summary"]
+            self.assertFalse(hs_deleted["ready"])
+            self.assertEqual(hs_deleted["status"], "missing_artifacts")
+            self.assertIn("proposal-requirements.json", hs_deleted["missing_files"])
+            self.assertIsNone(hs_deleted["fingerprint"])
+
+            with self.assertRaises(commands.CommandError) as ctx:
+                store.create("valid-proj", "experiments", "Execute finalized proposal")
+            self.assertEqual(ctx.exception.status, 409)
+            fake_piweb.new_session.assert_not_called()
+
+            # 2. Restore proposal-requirements.json, then tamper with proposal.md -> hash mismatch must block
+            (ws / "proposal-requirements.json").write_text(saved_req, encoding="utf-8")
+            (ws / "proposal.md").write_text(valid_md + "\nTampered trailing note.\n", encoding="utf-8")
+            after_tamper = reg.get_proposal(str(ws), draft_id)
+            self.assertFalse(after_tamper["handoff_summary"]["ready"])
+            self.assertEqual(after_tamper["handoff_summary"]["status"], "invalid")
+            with self.assertRaises(commands.CommandError) as ctx2:
+                store.create("valid-proj", "experiments", "Execute tampered proposal")
+            self.assertEqual(ctx2.exception.status, 409)
+            fake_piweb.new_session.assert_not_called()
 
     def test_commands_context_injects_finalized_handoff_package_and_unclipped_protocol(self):
         """CommandStore.context() for stage='experiments' injects all finalized handoff files

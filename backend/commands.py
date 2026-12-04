@@ -33,6 +33,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import settings
+try:
+    import handoff_contract
+except ImportError:  # pragma: no cover - package-qualified import
+    from backend import handoff_contract
 
 STATE_DIR = settings.state_dir() / "commands"
 PIWEB_URL = settings.piweb_url()
@@ -639,6 +643,7 @@ class CommandStore:
             out = {"id": cid, "project": record["project"], "stage": record["stage"], "text": record["text"],
                    "createdAt": record["createdAt"], "finishedAt": record.get("finishedAt"), "status": status,
                    "decision": record.get("decision"), "confirmation": confirmation, "ask": ask, "current": current,
+                   "handoff": record.get("handoff"),
                    "phases": [{"index": i + 1, "kind": v["phase"]["kind"], "sessionId": v["phase"]["sessionId"],
                                "toolMode": v["phase"]["toolMode"], "startedAt": v["phase"]["startedAt"], "state": v["state"],
                                "model": (v["parsed"] or {}).get("model"), "artifact": v["phase"].get("artifact")}
@@ -665,14 +670,73 @@ class CommandStore:
             out.append(r)
         return out
 
+    def _workspace_path(self, pid: str) -> Path:
+        return self.root / self.projects[pid]["workspace"]
+
+    def _capture_handoff_lock(
+        self,
+        pid: str,
+        stage: str,
+        expected_handoff: dict | None = None,
+    ) -> dict | None:
+        ws = self._workspace_path(pid)
+        present = handoff_contract.has_workspace_handoff(ws)
+        require_ready = bool(expected_handoff) or (stage == "experiments" and present)
+        if not require_ready and not (present and stage != "proposal"):
+            return None
+        state = handoff_contract.inspect_workspace_handoff(ws)
+        if not state or not state.get("ready"):
+            if require_ready:
+                detail = "; ".join((state or {}).get("errors") or ["Handoff package is missing or invalid"])
+                raise CommandError(409, f"Cannot start {stage} command: handoff package is not executable ({detail}).")
+            return None
+        fp = dict(state["fingerprint"])
+        if isinstance(expected_handoff, dict):
+            subset = {k: expected_handoff.get(k) for k in handoff_contract.FINGERPRINT_FIELDS if expected_handoff.get(k) is not None}
+            if subset:
+                diffs = handoff_contract.fingerprint_mismatches(subset, {k: fp.get(k) for k in subset})
+                if diffs:
+                    raise CommandError(
+                        409,
+                        "Workspace handoff package changed before planning (" + "; ".join(diffs) + "). Reload and try again.",
+                    )
+        return {**fp, "lockedAt": _now()}
+
+    def _verify_handoff_before_approval(self, record: dict) -> None:
+        ws = self._workspace_path(record["project"])
+        locked = record.get("handoff")
+        if locked:
+            state = handoff_contract.inspect_workspace_handoff(ws)
+            if not state or not state.get("ready"):
+                detail = "; ".join((state or {}).get("errors") or ["Handoff package is missing or invalid"])
+                raise CommandError(
+                    409,
+                    f"Cannot approve execution: workspace handoff package is no longer valid ({detail}). Fix the package and create a new plan.",
+                )
+            diffs = handoff_contract.fingerprint_mismatches(locked, state["fingerprint"])
+            if diffs:
+                raise CommandError(
+                    409,
+                    "Cannot approve execution: workspace handoff package changed after planning ("
+                    + "; ".join(diffs)
+                    + "). Create a new plan for the updated proposal.",
+                )
+            return
+        if record.get("stage") == "experiments" and handoff_contract.has_workspace_handoff(ws):
+            raise CommandError(
+                409,
+                "Cannot approve execution: a proposal handoff package was added to the workspace after this plan was created. Create a new plan.",
+            )
+
     # ---- actions
-    def create(self, pid: str, stage: str, text: str) -> dict:
+    def create(self, pid: str, stage: str, text: str, *, expected_handoff: dict | None = None) -> dict:
         text = (text or "").strip()
         if stage not in STAGES:
             raise CommandError(400, "Unknown stage")
         if not text or len(text) > MAX_TEXT:
             raise CommandError(400, f"Instruction must be 1-{MAX_TEXT} characters")
         project = self._project(pid)
+        handoff_lock = self._capture_handoff_lock(pid, stage, expected_handoff=expected_handoff)
         with self.lock:
             live = [self.view(r["id"]) for r in self.active()]
             live = [v for v in live if v["status"] not in TERMINAL]
@@ -683,7 +747,7 @@ class CommandStore:
                 raise CommandError(429, "Hourly command limit reached")
             cid = f"cmd-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
             record = {"id": cid, "project": pid, "stage": stage, "text": text, "createdAt": _now(), "phases": [],
-                      "status": None, "decision": None,
+                      "status": None, "decision": None, "handoff": handoff_lock,
                       "baseline": {"versions": [v["id"] for v in project.get("versions", [])],
                                    "reviews": [r["id"] for r in project.get("reviews", [])]}}
             self._save(record)
@@ -718,6 +782,7 @@ class CommandStore:
                 return self.view(cid)
             if execution_blocked:
                 raise CommandError(409, execution_blocked)
+            self._verify_handoff_before_approval(record)
             record["decision"] = {"status": "approved", "at": _now(), "note": note}
             record["status"] = None
             record.pop("finishedAt", None)
@@ -726,8 +791,18 @@ class CommandStore:
                              if v["phase"]["kind"] in {"plan", "plan-reply"})
         outputs = self._path(cid) / "outputs"
         outputs.mkdir(parents=True, exist_ok=True)
+        locked = record.get("handoff") or {}
+        handoff_banner = (
+            f"\n## Verified Handoff Lock\n"
+            f"- draft_id: {locked.get('draft_id')}\n"
+            f"- version: {locked.get('version')}\n"
+            f"- proposal_sha256: {locked.get('proposal_sha256')}\n"
+            f"- requirements_sha256: {locked.get('requirements_sha256')}\n"
+            if locked
+            else ""
+        )
         message = (EXEC_PROTOCOL.replace("{outputs}", str(outputs)).replace("{workspace}", str(self.root / self.projects[record["project"]]["workspace"]))
-                   + f"\n# Command {cid} · project {record['project']} · stage {record['stage']}\n\n## Original instruction\n{record['text']}\n\n"
+                   + f"\n# Command {cid} · project {record['project']} · stage {record['stage']}{handoff_banner}\n\n## Original instruction\n{record['text']}\n\n"
                    + f"## Approved plan (from the planning step)\n{plan_view['parsed']['finalText']}\n\n"
                    + f"## Operator note\n{note or '(none)'}\n")
         cwd = self._cwd(record["project"])

@@ -832,30 +832,72 @@ def _match_verbatim(proposal_text: str, candidate: str) -> str:
     return ""
 
 
+_DISCLAIMER_RE = re.compile(
+    r"(system\s+test|smoke\s+test|not\s+a\s+(?:new\s+)?research\s+claim|"
+    r"系统测试|不是新研究主张|非研究主张|仅用于测试|测试样例)",
+    re.I,
+)
+_FALSIFICATION_LEAD_RE = re.compile(
+    r"^(?:this\s+claim\s+is\s+(?:falsified|refuted)|falsification|refutation|fail\s+condition|negative\s+result)",
+    re.I,
+)
+
+
+def _is_disclaimer(text: str) -> bool:
+    return bool(_DISCLAIMER_RE.search(text or ""))
+
+
+def _infer_claim_type(claim_text: str, full_text: str = "") -> str:
+    """Infer schema-v2 claim_type honestly instead of forcing 'comparative'."""
+    low = (claim_text or "").lower()
+    if re.search(
+        r"\b(outperform|versus|vs\.?|compared\s+(?:to|with)|relative\s+to|baseline|ablation|margin|beat|faster\s+than|lower\s+than|higher\s+than)\b"
+        r"|(优于|超过|低于|高于|基线|消融|对比)",
+        low,
+    ):
+        return "comparative"
+    if re.search(
+        r"\b(at\s+least|at\s+most|threshold|criterion|target|exceed|>=|<=)\b"
+        r"|(至少|不超过|阈值|达到|判定标准)",
+        low,
+    ):
+        return "threshold"
+    if re.search(
+        r"\b(theorem|lemma|proposition|corollary|proof|provably|deductive)\b"
+        r"|(定理|引理|命题|证明)",
+        low,
+    ):
+        return "theoretical"
+    return "estimation"
+
+
 def _pick_grounded_excerpt(
     proposal_text: str,
     segments: list[str],
     candidates: list[str],
     keywords: tuple[str, ...],
-    fallback: str,
     *,
-    required: bool,
+    allow_disclaimer: bool = False,
 ) -> str:
+    """Return a genuine grounded verbatim excerpt matching a protocol field, or '' if absent.
+
+    Never fabricates a required field by copying the claim text or an unrelated fallback sentence.
+    """
     for cand in candidates:
         hit = _match_verbatim(proposal_text, cand)
-        if hit:
+        if hit and (allow_disclaimer or not _is_disclaimer(hit)):
             return hit
     best_seg = ""
     best_score = 0
     for seg in segments:
+        if not allow_disclaimer and _is_disclaimer(seg):
+            continue
         low = seg.lower()
         score = sum(1 for kw in keywords if kw in low)
         if score > best_score:
             best_score = score
             best_seg = seg
-    if best_seg:
-        return best_seg
-    return fallback if required else ""
+    return best_seg if best_score > 0 else ""
 
 
 def build_confirmed_requirements_packet(
@@ -869,9 +911,15 @@ def build_confirmed_requirements_packet(
     capabilities: dict[str, Any] | None = None,
     proposal_text: str = "",
 ) -> dict[str, Any]:
-    """Always emit a strict schema-v2 `planned_protocol` proposal-requirements.json
-    that passes `proposal_handoff.validate_packet(..., confirmed=True)` for downstream
-    Experiment + APD + APR handoff."""
+    """Build a schema-v2 `planned_protocol` proposal-requirements.json honestly.
+
+    Emits `status: "confirmed"` ONLY when every claim has genuine, grounded required
+    protocol fields with zero unresolved gaps and passes `validate_packet(..., confirmed=True)`.
+    When the proposal lacks real test/pass/fail/scope/uncertainty conditions (e.g., a
+    descriptive measurement or system-test fixture), emits `status: "candidate"` with
+    explicit missing fields and `gap` so the proposal can be frozen/saved without being
+    falsely marked executable.
+    """
     from . import proposal_handoff as ph
 
     proto = execution_protocol or {}
@@ -887,17 +935,20 @@ def build_confirmed_requirements_packet(
             pass
 
     segments = _verbatim_segments(proposal_text) if proposal_text else []
-    fallback_span = segments[0] if segments else ""
+    non_disclaimer_segments = [s for s in segments if not _is_disclaimer(s)]
+    fallback_span = non_disclaimer_segments[0] if non_disclaimer_segments else (segments[0] if segments else "")
 
     pb = proto.get("phase_b_preregistration") or {}
     raw_entries: list[dict[str, Any]] = []
     if pb.get("claim_verification_matrix"):
         for c in pb["claim_verification_matrix"]:
             if isinstance(c, dict) and str(c.get("claim") or "").strip():
+                claim_str = str(c.get("claim") or "").strip()
+                raw_type = str(c.get("claim_type") or "").strip().lower()
                 raw_entries.append({
                     "id": str(c.get("id") or f"claim_{len(raw_entries)+1}"),
-                    "claim": str(c.get("claim") or "").strip(),
-                    "claim_type": str(c.get("claim_type") or "comparative").strip().lower(),
+                    "claim": claim_str,
+                    "claim_type": raw_type if raw_type in ph.REQUIRED_BY_TYPE else _infer_claim_type(claim_str, proposal_text),
                     "test_candidates": [str(c.get("test_quote") or "")],
                     "fail_candidates": [str(c.get("refutation_quote") or "")],
                 })
@@ -908,20 +959,25 @@ def build_confirmed_requirements_packet(
                 raw_entries.append({
                     "id": f"claim_{idx}",
                     "claim": text_h,
-                    "claim_type": "comparative",
-                    "test_candidates": [text_h],
+                    "claim_type": _infer_claim_type(text_h, proposal_text),
+                    "test_candidates": [],
                     "fail_candidates": [],
                 })
     if not raw_entries:
-        # Derive core claims directly from proposal text headings/hypotheses/sentences
-        hyp_hits = [s for s in segments if re.search(r"\b(h\d+|rq\d+|hypothesis|claim|contribution|propose|outperform)\b", s, re.I)]
+        # Derive core claims directly from non-disclaimer, non-falsification proposal sentences
+        hyp_hits = [
+            s
+            for s in non_disclaimer_segments
+            if not _FALSIFICATION_LEAD_RE.search(s)
+            and re.search(r"\b(h\d+|rq\d+|hypothesis|claim|contribution|propose|outperform)\b", s, re.I)
+        ]
         chosen = hyp_hits[:4] if hyp_hits else ([fallback_span] if fallback_span else [title or "Primary research claim"])
         for idx, seg in enumerate(chosen, start=1):
             raw_entries.append({
                 "id": f"claim_{idx}",
                 "claim": seg,
-                "claim_type": "comparative",
-                "test_candidates": [seg],
+                "claim_type": _infer_claim_type(seg, proposal_text),
+                "test_candidates": [],
                 "fail_candidates": [],
             })
 
@@ -937,10 +993,8 @@ def build_confirmed_requirements_packet(
         if not cid or cid in seen_ids:
             cid = f"claim_{idx}"
         seen_ids.add(cid)
-        ctype = entry["claim_type"] if entry["claim_type"] in ph.REQUIRED_BY_TYPE else "comparative"
-        req_fields = set(ph.REQUIRED_BY_TYPE[ctype])
+        ctype = entry["claim_type"] if entry["claim_type"] in ph.REQUIRED_BY_TYPE else _infer_claim_type(entry["claim"], proposal_text)
         claim_text = entry["claim"]
-        claim_grounded = _match_verbatim(proposal_text, claim_text) or fallback_span
 
         row: dict[str, Any] = {
             "id": cid,
@@ -950,79 +1004,109 @@ def build_confirmed_requirements_packet(
             "test": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
-                [*entry.get("test_candidates", []), claim_text],
-                ("experiment", "evaluat", "protocol", "benchmark", "metric", "dataset", "test", "seed", "measure"),
-                claim_grounded,
-                required=("test" in req_fields),
+                list(entry.get("test_candidates", [])),
+                (
+                    "experiment", "evaluat", "protocol", "benchmark", "metric", "dataset",
+                    "seed", "measure", "held-out", "split", "实验", "评测", "指标", "测量", "基准",
+                ),
             ),
             "control": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
                 [*baselines, *controls],
-                ("baseline", "ablation", "control", "compar", "versus", "vs.", "reference", "oracle"),
-                claim_grounded,
-                required=("control" in req_fields),
+                (
+                    "baseline", "ablation", "control", "compar", "versus", "vs.", "reference", "oracle",
+                    "基线", "消融", "对照",
+                ),
             ),
             "pass_condition": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
-                [claim_text],
-                ("outperform", "improv", "exceed", "achiev", "margin", "threshold", "criterion", "target", "non-inferior", "at least", "<=", ">="),
-                claim_grounded,
-                required=("pass_condition" in req_fields),
+                [],
+                (
+                    "outperform", "improv", "exceed", "achiev", "margin", "threshold",
+                    "criterion", "target", "non-inferior", "at least", "<=", ">=",
+                    "优于", "提升", "达到", "阈值", "判定标准", "通过条件",
+                ),
             ),
             "fail_condition": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
                 [*entry.get("fail_candidates", []), *falsifications],
-                ("falsif", "refut", "fail", "negative", "degrad", "violat", "reject", "below", "worse", "stop", "fallback"),
-                claim_grounded,
-                required=("fail_condition" in req_fields),
+                (
+                    "falsif", "refut", "fail", "negative", "degrad", "violat", "reject",
+                    "below", "worse", "stop condition", "fallback",
+                    "证伪", "反驳", "失败条件", "退化", "低于", "停止条件",
+                ),
             ),
             "untested_condition": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
                 [budget],
-                ("inconclusive", "untested", "stop condition", "abort", "budget", "infeasible", "out of scope"),
-                "",
-                required=False,
+                (
+                    "inconclusive", "untested", "stop condition", "abort", "budget",
+                    "infeasible", "out of scope", "未测", "中止", "预算上限",
+                ),
             ),
             "assumptions": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
                 [],
-                ("assum", "theorem", "lemma", "lipschitz", "convex", "monoton", "condition", "under "),
-                claim_grounded,
-                required=("assumptions" in req_fields),
+                (
+                    "assum", "theorem", "lemma", "lipschitz", "convex", "monoton",
+                    "condition", "under ", "假设", "定理", "引理",
+                ),
             ),
             "evidence_scope": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
                 [budget],
-                ("dataset", "scope", "regime", "seed", "split", "domain", "setting", "budget", "hardware"),
-                claim_grounded,
-                required=("evidence_scope" in req_fields),
+                (
+                    "dataset", "scope", "regime", "seed", "split", "domain", "setting",
+                    "budget", "hardware", "population", "数据集", "范围", "规模", "硬件", "预算",
+                ),
             ),
             "uncertainty": _pick_grounded_excerpt(
                 proposal_text,
                 segments,
                 [],
-                ("confidence", "interval", "bootstrap", "variance", "std", "p-value", "paired", "binomial", "seed", "error"),
-                claim_grounded,
-                required=("uncertainty" in req_fields),
+                (
+                    "confidence", "interval", "bootstrap", "variance", "std", "p-value",
+                    "paired", "binomial", "error bar", "置信区间", "方差", "标准差", "误差",
+                ),
             ),
         }
+
+        req_keys = ph.REQUIRED_BY_TYPE[ctype]
+        missing = ph.missing_fields(row)
+        gaps: list[str] = []
+        if _is_disclaimer(claim_text):
+            gaps.append("Source text explicitly states it is a test fixture rather than a research claim.")
+        if missing:
+            gaps.append("Missing grounded protocol requirements: " + ", ".join(missing))
+        if row["pass_condition"] and row["fail_condition"] and row["pass_condition"] == row["fail_condition"]:
+            gaps.append("pass_condition and fail_condition collapse to the same excerpt.")
+        non_empty_req = [row[k] for k in req_keys if row.get(k)]
+        if len(non_empty_req) >= 2 and all(v == claim_text for v in non_empty_req):
+            gaps.append("Required protocol fields collapse onto the claim statement without distinct test criteria.")
+        row["gap"] = " ".join(gaps)
         claims.append(row)
 
     packet: dict[str, Any] = {
         "schema_version": ph.SCHEMA_VERSION,
-        "status": "confirmed",
+        "status": "candidate",
         "kind": "planned_protocol",
         "proposal_sha256": effective_sha,
         "claims": claims,
     }
+    if proposal_text and not ph.unresolved_claims(packet):
+        confirmed_candidate = {**packet, "status": "confirmed"}
+        try:
+            return ph.validate_packet(confirmed_candidate, proposal_text, confirmed=True)
+        except ValueError:
+            pass
     if proposal_text:
-        return ph.validate_packet(packet, proposal_text, confirmed=True)
+        return ph.validate_packet(packet, proposal_text, confirmed=False)
     return packet
 
 
