@@ -317,8 +317,13 @@ Hard rules
   there first (LOOP_CONTROL.md, AGENTS.md, WRITE_HOLD, EXP_PAUSE) and pass absolute project paths to tools.
 - When a finalized proposal handoff package exists in {workspace} (`proposal_finalization.json`,
   `proposal-requirements.json`, `execution-protocol.json`, `rq-contract.json`, `workspace-capabilities.json`),
-  follow its confirmed claims, baselines, falsification rules and hardware constraints, and record completed
-  experiment hand-offs in `{workspace}/HANDOFF.jsonl` (and `paper/paper.yaml` / `paper/data/*.csv` for APD/APR).
+  follow its confirmed claims, baselines, falsification rules and hardware constraints.
+- For APD/APR downstream handoff: export clean long-format CSV tables
+  (`group,method,dataset,metric,value,std,n,unit,higher_is_better,uncertainty,protocol`) into
+  `{workspace}/paper/data/` aligned 1:1 with `paper/paper.yaml` `presentation.chart_requests`, append a sealed
+  experiment hand-off JSONL line to `{workspace}/HANDOFF.jsonl` carrying `protocol_sha` from
+  `proposal_finalization.json`, and do NOT list a custom `execution-record.json` in `writing.material_files`
+  unless it matches APD's per-arm evidence ledger schema (otherwise APD's `executed_method_audit` will block APR).
 - Put new files you create for this command in {outputs} unless the approved plan names another path.
 - Finish with a short report: what was done, created files (absolute paths), APD/APR/Gemcp job ids,
   and anything still pending.
@@ -479,8 +484,9 @@ class CommandStore:
         parts.append(f"## Research proposal {p.get('proposalVersion')} (source: {(p.get('proposal') or {}).get('label')})\n"
                      + self._read(p.get("proposal"), proposal_limit))
 
-        # Inject finalized Proposal Loop handoff package so PiWeb Plan (no tools) sees the exact downstream contract.
-        if workspace is not None and stage in {"proposal", "experiments", "paper", "general"}:
+        # Inject finalized Proposal Loop handoff package so PiWeb Plan (no tools) sees the exact upstream/downstream contract
+        # across proposal, experiments, paper, review (APR -> next-round iteration), and general stages.
+        if workspace is not None and stage in {"proposal", "experiments", "paper", "review", "general"}:
             handoff_specs = [
                 ("proposal_finalization.json", "Finalized proposal receipt (proposal_finalization.json)", 4000),
                 ("proposal-requirements.json", "Confirmed protocol requirements (proposal-requirements.json)", 9000 if stage == "experiments" else 5000),
@@ -492,9 +498,10 @@ class CommandStore:
                 content = self._read_ws_file(workspace, fname, lim)
                 if content:
                     parts.append(f"## {heading}\n```json\n{content}\n```")
-            lit_brief = self._read_ws_literature_brief(workspace, 4000)
-            if lit_brief:
-                parts.append(f"## Verified proposal literature registry (proposal-literature.json)\n{lit_brief}")
+            if stage != "review":
+                lit_brief = self._read_ws_literature_brief(workspace, 4000)
+                if lit_brief:
+                    parts.append(f"## Verified proposal literature registry (proposal-literature.json)\n{lit_brief}")
         versions = sorted(p.get("versions", []), key=lambda v: v.get("date") or "")[-5:]
         parts.append("## Latest APD builds\n" + "\n".join(
             f"- {v['id']} · {v.get('date')} · {v.get('kind')} · pages {v.get('pages')} · inputs: {'; '.join(v.get('reasons') or []) or 'none recorded'}"

@@ -397,6 +397,16 @@ class ProposalLoopModuleTests(unittest.TestCase):
             ):
                 self.assertIn(marker, ctx, f"Missing expected handoff marker in PiWeb Plan context: {marker}")
 
+            # Verify stage='review' (APR -> next-round closed-loop handoff) also receives finalized handoff & RQ contract
+            ctx_review = store.context("demo-proj", "review")
+            for marker in ("reqsha123456", "UNIQUE_CLAIM_442", "UNIQUE_CORE_RQ_551", "UNIQUE_GPU_TAG"):
+                self.assertIn(marker, ctx_review, f"Missing expected handoff marker in review stage context: {marker}")
+
+            # Verify EXEC_PROTOCOL encodes the verified APD long-format CSV, HANDOFF.jsonl, and execution-record.json guard
+            self.assertIn("higher_is_better", commands.EXEC_PROTOCOL)
+            self.assertIn("HANDOFF.jsonl", commands.EXEC_PROTOCOL)
+            self.assertIn("executed_method_audit", commands.EXEC_PROTOCOL)
+
 
 if __name__ == "__main__":
     unittest.main()

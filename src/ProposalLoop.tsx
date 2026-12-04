@@ -1264,8 +1264,8 @@ export function ProposalLoop({
                         const prompt = [
                           `Execute the finalized research proposal v${detail.version} ("${detail.title}") end-to-end from the confirmed handoff package in this project workspace:`,
                           `1. Read proposal.md (sha256 ${sha || 'latest'}), proposal-requirements.json (protocol_sha ${reqSha || 'confirmed'}), execution-protocol.json, rq-contract.json, workspace-capabilities.json, and proposal-literature.json.`,
-                          `2. Implement and run all planned experiments, baselines, controls, and ablations covering every confirmed claim in proposal-requirements.json within workspace hardware/runtime limits; export result tables/figures into paper/data/ and append a structured experiment hand-off entry to HANDOFF.jsonl.`,
-                          `3. Bootstrap/update paper/paper.yaml (and paper/idea.md) from the finalized proposal and verified experiment outputs, then run APD paper drafting (apd_write_paper) and APR review (apr_review_paper).`,
+                          `2. Implement and run all planned experiments, baselines, controls, and ablations covering every confirmed claim in proposal-requirements.json within workspace hardware/runtime limits; export clean APD long-format CSVs (group,method,dataset,metric,value,std,n,unit,higher_is_better,uncertainty,protocol) into paper/data/ aligned 1:1 with presentation.chart_requests, and append a sealed experiment hand-off JSONL entry to HANDOFF.jsonl bound to protocol_sha.`,
+                          `3. Bootstrap/update paper/paper.yaml (enabling visuals.images with composition_library: builtin and omitting any non-ledger execution-record.json from writing.material_files) and paper/idea.md, then run APD paper drafting (apd_write_paper) and APR review (apr_review_paper).`,
                         ].join('\n');
                         const cmd = await commandApi.create(pid, 'experiments', prompt);
                         setHandoffCmdId(cmd.id);

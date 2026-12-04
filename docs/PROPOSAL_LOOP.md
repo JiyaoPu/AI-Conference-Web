@@ -49,3 +49,13 @@
 
 > [!NOTE]
 > The gateway requires `AICONF_OPERATOR_HASH_FILE` to unlock Proposal Loop write actions and Research Commands, and `AICONF_PIWEB_URL` must point to the same-host loopback PiWeb port (with `AICONF_PIWEB_SESSIONS` pointing to PiWeb's local session JSONL directory).
+
+## Upstream & Downstream Handoff Contract
+
+1. **Proposal Loop → Downstream (`finalize`)**:
+   - Emits `proposal-requirements.json` (`schema_version: 2`, `kind: "planned_protocol"`, `status: "confirmed"`, strictly passing `proposal_handoff.validate_packet(..., confirmed=True)`), `proposal_finalization.json` (`review_version`, `confirmed_at`, `requirements_sha256`, portable relative `artifacts`), `execution-protocol.json`, `rq-contract.json`, `workspace-capabilities.json`, `proposal-literature.json` (`proposal_sha256`-bound), and appends an idempotent `proposal_finalized` entry to `<workspace>/HANDOFF.jsonl`.
+   - The **Downstream Handoff** card in `ProposalLoop.tsx` dispatches a standardized `experiments` Research Command to PiWeb; `backend/commands.py` injects all finalized handoff artifacts plus unclipped `proposal.md` (up to 20,000 chars) into PiWeb's toolless Plan phase.
+2. **Experiments → APD / APR**:
+   - Export clean APD long-format CSVs (`group,method,dataset,metric,value,std,n,unit,higher_is_better,uncertainty,protocol`) into `paper/data/` aligned 1:1 with `paper/paper.yaml` `presentation.chart_requests`, append a sealed experiment hand-off entry to `HANDOFF.jsonl` bound to `protocol_sha`, and omit custom non-ledger `execution-record.json` from `writing.material_files` so APD's `executed_method_audit` does not block `apr_review_paper`.
+3. **APR Review → Next Closed-Loop Iteration**:
+   - The **Auto Paper Review** tab (`RealReview` in `src/RealProject.tsx`) provides a one-click **Handoff findings to next loop** button dispatching a `review` Research Command to PiWeb; `backend/commands.py` injects the finalized `proposal_finalization.json`, `proposal-requirements.json`, and `rq-contract.json` alongside the latest APR review report and structured `findings.json`.
