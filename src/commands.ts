@@ -13,7 +13,35 @@ export interface HandoffLock {
   version: number | string;
   proposal_sha256: string;
   requirements_sha256: string;
+  bundle_sha256?: string;
+  bundleDir?: string;
   lockedAt?: string;
+}
+export interface HandoffVerification {
+  present?: boolean;
+  ready?: boolean;
+  status?: string;
+  draft_id?: string | null;
+  version?: number | null;
+  proposal_sha256?: string | null;
+  actual_proposal_sha256?: string | null;
+  requirements_sha256?: string | null;
+  actual_requirements_sha256?: string | null;
+  bundle_sha256?: string | null;
+  requirements_status?: string | null;
+  claims_count?: number;
+  confirmed_at?: number | null;
+  artifacts?: Record<string, string>;
+  autonomous_execution_authorized?: boolean;
+  missing_files?: string[];
+  unresolved_claims?: Array<{
+    id: string;
+    claim_type?: string;
+    missing_fields?: string[];
+    gap?: string;
+  }>;
+  errors?: string[];
+  fingerprint?: HandoffLock | null;
 }
 export interface ResearchCommand {
   id: string; project: string; stage: CommandStage; text: string; createdAt: string; finishedAt?: string | null; status: CommandStatus;
@@ -37,8 +65,24 @@ export const commandApi = {
   unlock: (passcode: string) => send<{ authorized: boolean }>('/api/operator/login', { passcode }),
   list: (project: string) => send<{ commands: ResearchCommand[] }>(`/api/commands?project=${encodeURIComponent(project)}`),
   detail: (id: string) => send<ResearchCommand>(`/api/commands/${id}`),
-  create: (project: string, stage: CommandStage, text: string, handoff?: HandoffLock) =>
-    send<ResearchCommand>('/api/commands', handoff ? { project, stage, text, handoff } : { project, stage, text }),
+  create: (
+    project: string,
+    stage: CommandStage,
+    text: string,
+    options?: HandoffLock | { handoff?: HandoffLock; require_handoff?: boolean },
+  ) => {
+    const payload: Record<string, unknown> = { project, stage, text };
+    if (options) {
+      if ('draft_id' in options) {
+        payload.handoff = options;
+        payload.require_handoff = true;
+      } else {
+        if (options.handoff) payload.handoff = options.handoff;
+        if (options.require_handoff) payload.require_handoff = true;
+      }
+    }
+    return send<ResearchCommand>('/api/commands', payload);
+  },
   decide: (id: string, decision: 'approve' | 'reject', note: string) => send<ResearchCommand>(`/api/commands/${id}/decision`, { decision, note }),
   reply: (id: string, message: string) => send<ResearchCommand>(`/api/commands/${id}/reply`, { message }),
   cancel: (id: string) => send<ResearchCommand>(`/api/commands/${id}/cancel`, {}),

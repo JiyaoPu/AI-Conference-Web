@@ -262,31 +262,46 @@ class CommandFlowTests(unittest.TestCase):
             },
         }
         (ws / "proposal_finalization.json").write_text(json.dumps(fin, indent=2), encoding="utf-8")
-        return {
-            "draft_id": draft_id,
-            "version": version,
-            "proposal_sha256": prop_sha,
-            "requirements_sha256": req_sha,
-        }
+        import handoff_contract
+
+        inspected = handoff_contract.inspect_workspace_handoff(ws)
+        assert inspected and inspected["ready"] and inspected["fingerprint"]
+        return dict(inspected["fingerprint"])
 
     def test_handoff_version_lock_rejects_swap_or_deletion_before_approval(self):
         ws = Path(self.tmp.name) / "root/ws"
         fp_a = self._write_valid_handoff(ws, draft_id="draft-A", version=1, tag="A")
 
-        # 1. Create plan on version A -> locks draft_id, version, proposal_sha256, requirements_sha256
-        view = self.store.create("sample", "experiments", "Execute finalized proposal A", expected_handoff=fp_a)
+        # 1. Create plan on version A -> freezes immutable read-only handoff-bundle/ and locks full bundle_sha256
+        view = self.store.create("sample", "experiments", "Execute finalized proposal A", expected_handoff=fp_a, require_handoff=True)
         self.assertEqual(len(self.fake.requests), 1)
         self.assertEqual(view["handoff"]["draft_id"], "draft-A")
         self.assertEqual(view["handoff"]["version"], 1)
         self.assertEqual(view["handoff"]["proposal_sha256"], fp_a["proposal_sha256"])
         self.assertEqual(view["handoff"]["requirements_sha256"], fp_a["requirements_sha256"])
+        self.assertEqual(view["handoff"]["bundle_sha256"], fp_a["bundle_sha256"])
+        bundle_dir = Path(view["handoff"]["bundleDir"])
+        self.assertTrue((bundle_dir / "manifest.json").is_file())
+        self.assertTrue((bundle_dir / "proposal-requirements.json").is_file())
+        self.assertIn(fp_a["bundle_sha256"], self.fake.requests[0][2]["message"])
+        self.assertIn(str(bundle_dir), self.fake.requests[0][2]["message"])
 
         block = '```aiconf-confirm\n{"summary": "Run A", "actions": ["run_exp"], "estimated_cost": "1"}\n```'
         self.fake.finish(self.sid(view), "Plan for A\n" + block)
         time.sleep(1.1)
         self.assertEqual(self.store.view(view["id"])["status"], "awaiting_confirmation")
 
-        # 2. Swap workspace handoff package to version B BEFORE operator approves -> MUST reject with 409
+        # 2. Mutating execution-protocol.json alone (even without touching proposal.md) changes bundle_sha256 -> 409
+        saved_exec_proto = (ws / "execution-protocol.json").read_text(encoding="utf-8")
+        (ws / "execution-protocol.json").write_text(json.dumps({"draft_id": "draft-A", "version": 1, "tampered": True}), encoding="utf-8")
+        with self.assertRaises(commands.CommandError) as ctx_proto:
+            self.store.decide(view["id"], True, "approve tampered proto", None)
+        self.assertEqual(ctx_proto.exception.status, 409)
+        self.assertIn("bundle_sha256", str(ctx_proto.exception))
+        self.assertEqual(len(self.fake.requests), 1)
+        (ws / "execution-protocol.json").write_text(saved_exec_proto, encoding="utf-8")
+
+        # 3. Swap workspace handoff package to version B BEFORE operator approves -> MUST reject with 409
         self._write_valid_handoff(ws, draft_id="draft-B", version=2, tag="B")
         with self.assertRaises(commands.CommandError) as ctx_swap:
             self.store.decide(view["id"], True, "approve anyway", None)
@@ -295,14 +310,14 @@ class CommandFlowTests(unittest.TestCase):
         self.assertEqual(len(self.fake.requests), 1)  # NO execution session sent to PiWeb
         self.assertEqual(self.store.view(view["id"])["status"], "awaiting_confirmation")
 
-        # 3. Delete proposal-requirements.json BEFORE operator approves -> MUST also reject with 409
+        # 4. Delete proposal-requirements.json BEFORE operator approves -> MUST also reject with 409
         (ws / "proposal-requirements.json").unlink()
         with self.assertRaises(commands.CommandError) as ctx_del:
             self.store.decide(view["id"], True, "approve missing", None)
         self.assertEqual(ctx_del.exception.status, 409)
         self.assertEqual(len(self.fake.requests), 1)  # STILL no execution session sent
 
-        # 4. Restore exact version A -> approval succeeds and pins verified fingerprint into execution prompt
+        # 5. Restore exact version A -> approval succeeds and pins the SAME immutable bundle into execution prompt
         self._write_valid_handoff(ws, draft_id="draft-A", version=1, tag="A")
         executing = self.store.decide(view["id"], True, "verified A", None)
         self.assertEqual(executing["status"], "executing")
@@ -311,6 +326,30 @@ class CommandFlowTests(unittest.TestCase):
         self.assertEqual(path, "/api/agent/new")
         self.assertIn("draft-A", body["message"])
         self.assertIn(fp_a["requirements_sha256"], body["message"])
+        self.assertIn(fp_a["bundle_sha256"], body["message"])
+        self.assertIn(str(bundle_dir), body["message"])
+
+    def test_apr_next_round_review_stage_enforces_same_handoff_gate_and_lock(self):
+        """APR next-loop ('review') must go through the exact same handoff gate and approval lock as Proposal first-round."""
+        ws = Path(self.tmp.name) / "root/ws"
+        # 1. With require_handoff=True and no handoff package -> rejected 409
+        with self.assertRaises(commands.CommandError) as ctx_missing:
+            self.store.create("sample", "review", "Next loop from APR", require_handoff=True)
+        self.assertEqual(ctx_missing.exception.status, 409)
+        self.assertEqual(len(self.fake.requests), 0)
+
+        # 2. With valid handoff package A -> Plan locks immutable bundle -> swap to B -> approval rejected 409
+        fp_a = self._write_valid_handoff(ws, draft_id="draft-APR-A", version=1, tag="AprA")
+        rev_cmd = self.store.create("sample", "review", "Address APR findings", expected_handoff=fp_a, require_handoff=True)
+        self.assertEqual(rev_cmd["handoff"]["bundle_sha256"], fp_a["bundle_sha256"])
+        self.fake.finish(self.sid(rev_cmd), 'Plan next round\n```aiconf-confirm\n{"summary": "Revise"}\n```')
+        time.sleep(1.1)
+
+        self._write_valid_handoff(ws, draft_id="draft-APR-B", version=2, tag="AprB")
+        with self.assertRaises(commands.CommandError) as ctx_swap:
+            self.store.decide(rev_cmd["id"], True, "approve review round", None)
+        self.assertEqual(ctx_swap.exception.status, 409)
+        self.assertEqual(len(self.fake.requests), 1)  # Zero execution sessions sent
 
 
 class CommandHttpTests(unittest.TestCase):

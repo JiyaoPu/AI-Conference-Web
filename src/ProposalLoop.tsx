@@ -18,7 +18,7 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { commandApi, type ResearchCommand } from './commands';
+import { commandApi, type HandoffVerification, type ResearchCommand } from './commands';
 import { diffProposalMarkdown, type DiffBlock } from './proposalDiff';
 import { Card, Empty } from './ui';
 import { Markdown, type RealProjectData } from './RealProject';
@@ -170,36 +170,7 @@ interface ProposalDetail {
     model_calls: number;
   };
   versions: ProposalVersionEntry[];
-  handoff_summary?: {
-    present?: boolean;
-    ready?: boolean;
-    status?: string;
-    draft_id?: string | null;
-    version?: number | null;
-    proposal_sha256?: string | null;
-    actual_proposal_sha256?: string | null;
-    requirements_sha256?: string | null;
-    actual_requirements_sha256?: string | null;
-    requirements_status?: string | null;
-    claims_count?: number;
-    confirmed_at?: number | null;
-    artifacts?: Record<string, string>;
-    autonomous_execution_authorized?: boolean;
-    missing_files?: string[];
-    unresolved_claims?: Array<{
-      id: string;
-      claim_type?: string;
-      missing_fields?: string[];
-      gap?: string;
-    }>;
-    errors?: string[];
-    fingerprint?: {
-      draft_id: string;
-      version: number | string;
-      proposal_sha256: string;
-      requirements_sha256: string;
-    } | null;
-  } | null;
+  handoff_summary?: HandoffVerification | null;
 }
 
 const AXES_ZH: Record<string, string> = {
@@ -1328,7 +1299,10 @@ export function ProposalLoop({
                             `2. Implement and run all planned experiments, baselines, controls, and ablations covering every confirmed claim in proposal-requirements.json within workspace hardware/runtime limits; export clean APD long-format CSVs (group,method,dataset,metric,value,std,n,unit,higher_is_better,uncertainty,protocol) into paper/data/ aligned 1:1 with presentation.chart_requests, and append a sealed experiment hand-off JSONL entry to HANDOFF.jsonl bound to protocol_sha.`,
                             `3. Bootstrap/update paper/paper.yaml (enabling visuals.images with composition_library: builtin and omitting any non-ledger execution-record.json from writing.material_files) and paper/idea.md, then run APD paper drafting (apd_write_paper) and APR review (apr_review_paper).`,
                           ].join('\n');
-                          const cmd = await commandApi.create(pid, 'experiments', prompt, hs.fingerprint);
+                          const cmd = await commandApi.create(pid, 'experiments', prompt, {
+                            handoff: hs.fingerprint,
+                            require_handoff: true,
+                          });
                           setHandoffCmdId(cmd.id);
                           setNotice(`已派发下游实验与 APD/APR 交接指令 ${cmd.id}（已锁定协议 ${reqSha}），等待 Plan 确认后执行。`);
                           onCommandCreated?.(cmd);

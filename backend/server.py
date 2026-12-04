@@ -733,8 +733,10 @@ def handler_for(store: Store, static_root: Path | str | None = None, access: Acc
                 raise commands_mod.CommandError(403, "Operator authorization required to run research commands")
             if path == "/api/commands":
                 expected_handoff = body.get("handoff") if isinstance(body.get("handoff"), dict) else None
+                require_handoff = bool(body.get("require_handoff"))
                 return self.json(201, commands.create(str(body.get("project") or ""), str(body.get("stage") or ""),
-                                                      str(body.get("text") or ""), expected_handoff=expected_handoff))
+                                                      str(body.get("text") or ""), expected_handoff=expected_handoff,
+                                                      require_handoff=require_handoff))
             parts = path.split("/")
             if len(parts) == 5:
                 cid, action = parts[3], parts[4]

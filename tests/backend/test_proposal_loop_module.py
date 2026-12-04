@@ -426,14 +426,15 @@ class ProposalLoopModuleTests(unittest.TestCase):
                     proposal_requirements=req_pkt,
                 )
 
-            # Gateway CommandStore must refuse to dispatch stage='experiments' (0 PiWeb calls)
+            # Gateway CommandStore must refuse BOTH Proposal first-round ('experiments') AND APR next-round ('review')
             fake_piweb = mock.MagicMock()
             projects = {"sort-proj": {"id": "sort-proj", "workspace": "runs/sort-proj"}}
             snapshot = lambda: {"projects": [{"id": "sort-proj", "versions": [], "reviews": [], "real": {}}]}
             store = commands.CommandStore(projects, snapshot, piweb=fake_piweb, state_dir=root / "state", root=root)
-            with self.assertRaises(commands.CommandError) as ctx:
-                store.create("sort-proj", "experiments", "Run sorting experiments")
-            self.assertEqual(ctx.exception.status, 409)
+            for stage in ("experiments", "review"):
+                with self.assertRaises(commands.CommandError) as ctx:
+                    store.create("sort-proj", stage, f"Run {stage} on incomplete protocol")
+                self.assertEqual(ctx.exception.status, 409)
             fake_piweb.new_session.assert_not_called()
 
     def test_missing_or_tampered_handoff_files_block_readiness_and_dispatch(self):
@@ -498,20 +499,22 @@ class ProposalLoopModuleTests(unittest.TestCase):
             self.assertIn("proposal-requirements.json", hs_deleted["missing_files"])
             self.assertIsNone(hs_deleted["fingerprint"])
 
-            with self.assertRaises(commands.CommandError) as ctx:
-                store.create("valid-proj", "experiments", "Execute finalized proposal")
-            self.assertEqual(ctx.exception.status, 409)
+            for stage in ("experiments", "review"):
+                with self.assertRaises(commands.CommandError) as ctx:
+                    store.create("valid-proj", stage, f"Execute {stage} with missing requirements")
+                self.assertEqual(ctx.exception.status, 409)
             fake_piweb.new_session.assert_not_called()
 
-            # 2. Restore proposal-requirements.json, then tamper with proposal.md -> hash mismatch must block
+            # 2. Restore proposal-requirements.json, then tamper with proposal.md -> hash mismatch must block both stages
             (ws / "proposal-requirements.json").write_text(saved_req, encoding="utf-8")
             (ws / "proposal.md").write_text(valid_md + "\nTampered trailing note.\n", encoding="utf-8")
             after_tamper = reg.get_proposal(str(ws), draft_id)
             self.assertFalse(after_tamper["handoff_summary"]["ready"])
             self.assertEqual(after_tamper["handoff_summary"]["status"], "invalid")
-            with self.assertRaises(commands.CommandError) as ctx2:
-                store.create("valid-proj", "experiments", "Execute tampered proposal")
-            self.assertEqual(ctx2.exception.status, 409)
+            for stage in ("experiments", "review"):
+                with self.assertRaises(commands.CommandError) as ctx2:
+                    store.create("valid-proj", stage, f"Execute {stage} with tampered proposal")
+                self.assertEqual(ctx2.exception.status, 409)
             fake_piweb.new_session.assert_not_called()
 
     def test_commands_context_injects_finalized_handoff_package_and_unclipped_protocol(self):
