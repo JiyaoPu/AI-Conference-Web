@@ -33,6 +33,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import settings
+try:
+    import handoff_contract
+except ImportError:  # pragma: no cover - package-qualified import
+    from backend import handoff_contract
 
 STATE_DIR = settings.state_dir() / "commands"
 PIWEB_URL = settings.piweb_url()
@@ -315,6 +319,17 @@ Hard rules
 - Never delete, overwrite or rewrite historical records, archived versions, reviews or experiment logs.
 - The research project lives in {workspace} (your working folder is separate). Read its control files
   there first (LOOP_CONTROL.md, AGENTS.md, WRITE_HOLD, EXP_PAUSE) and pass absolute project paths to tools.
+- When an immutable Verified Handoff Bundle is pinned below (`bundle_dir` + `manifest.json`), treat that
+  read-only bundle as the single authoritative source of truth for `proposal.md`, `proposal_finalization.json`,
+  `proposal-requirements.json`, `execution-protocol.json`, `rq-contract.json`, `workspace-capabilities.json`,
+  and `proposal-literature.json`, and follow its confirmed claims, baselines, falsification rules and hardware
+  constraints. Do not modify or deviate from that locked protocol without operator authorization.
+- For APD/APR downstream handoff: export clean long-format CSV tables
+  (`group,method,dataset,metric,value,std,n,unit,higher_is_better,uncertainty,protocol`) into
+  `{workspace}/paper/data/` aligned 1:1 with `paper/paper.yaml` `presentation.chart_requests`, append a sealed
+  experiment hand-off JSONL line to `{workspace}/HANDOFF.jsonl` carrying `protocol_sha` from
+  `proposal_finalization.json`, and do NOT list a custom `execution-record.json` in `writing.material_files`
+  unless it matches APD's per-arm evidence ledger schema (otherwise APD's `executed_method_audit` will block APR).
 - Put new files you create for this command in {outputs} unless the approved plan names another path.
 - Finish with a short report: what was done, created files (absolute paths), APD/APR/Gemcp job ids,
   and anything still pending.
@@ -410,9 +425,60 @@ class CommandStore:
             out.append(f"- {f.get('id')} [{f.get('severity')}, {f.get('disposition')}, {f.get('location')}] {title} — required: {_clip(str(action or ''), 300)}")
         return out
 
-    def context(self, pid: str, stage: str) -> str:
+    def _workspace_dir(self, pid: str) -> Path | None:
+        cfg = self.projects.get(pid) or {}
+        rel = cfg.get("workspace")
+        if not rel:
+            return None
+        try:
+            ws = (self.root / rel).resolve()
+            root = self.root.resolve()
+            if not ws.is_relative_to(root) or not ws.is_dir():
+                return None
+            return ws
+        except OSError:
+            return None
+
+    def _read_ws_file(self, workspace: Path | None, rel_path: str, limit: int) -> str | None:
+        if workspace is None:
+            return None
+        try:
+            path = (workspace / rel_path).resolve()
+            if not path.is_relative_to(workspace) or not path.is_file():
+                return None
+            return _clip(path.read_text(encoding="utf-8", errors="replace"), limit)
+        except OSError:
+            return None
+
+    def _read_ws_literature_brief(self, workspace: Path | None, limit: int = 4000) -> str | None:
+        if workspace is None:
+            return None
+        try:
+            path = (workspace / "proposal-literature.json").resolve()
+            if not path.is_relative_to(workspace) or not path.is_file():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        sources = data.get("sources") if isinstance(data, dict) else None
+        if not isinstance(sources, list) or not sources:
+            return None
+        lines = [f"proposal_sha256: {data.get('proposal_sha256') or 'unrecorded'} · {len(sources)} verified references"]
+        for s in sources[:30]:
+            if not isinstance(s, dict):
+                continue
+            sid = s.get("id") or ""
+            year = s.get("year") or ""
+            title = str(s.get("title") or "").strip()
+            url = str(s.get("url") or "").strip()
+            lines.append(f"- [{sid}] ({year}) {title}" + (f" — {url}" if url else ""))
+        return _clip("\n".join(lines), limit)
+
+    def context(self, pid: str, stage: str, *, handoff_bundle_dir: Path | None = None) -> str:
         p = self._project(pid)
         real = p.get("real") or {}
+        workspace = self._workspace_dir(pid)
+        handoff_source = handoff_bundle_dir if (handoff_bundle_dir is not None and handoff_bundle_dir.is_dir()) else workspace
         parts = [f"# Project {p.get('name')} — {p.get('title')}",
                  f"Status marker: {p.get('status')} ({p.get('statusNote')}). Running jobs: "
                  + (", ".join(f"{j['kind']} {j['request']}" for j in real.get("runningJobs", [])) or "none"),
@@ -421,9 +487,38 @@ class CommandStore:
         parts.append("## Core contributions (paper.yaml)\n" + "\n".join(
             f"- {i.get('title')}: {i.get('evidence') if isinstance(i.get('evidence'), str) else (i.get('evidence') or {}).get('primary', '')}"
             for i in p.get("innovations", [])))
-        proposal_limit = 16000 if stage in {"proposal", "general"} else 5000
-        parts.append(f"## Research proposal {p.get('proposalVersion')} (source: {(p.get('proposal') or {}).get('label')})\n"
-                     + self._read(p.get("proposal"), proposal_limit))
+        proposal_limit = 20000 if stage in {"proposal", "experiments", "general"} else 8000
+        bundle_proposal = self._read_ws_file(handoff_bundle_dir, "proposal.md", proposal_limit) if handoff_bundle_dir else None
+        if bundle_proposal is not None:
+            parts.append(f"## Research proposal {p.get('proposalVersion')} (immutable handoff bundle: {handoff_bundle_dir / 'proposal.md'})\n"
+                         + bundle_proposal)
+        else:
+            parts.append(f"## Research proposal {p.get('proposalVersion')} (source: {(p.get('proposal') or {}).get('label')})\n"
+                         + self._read(p.get("proposal"), proposal_limit))
+
+        # Inject finalized Proposal Loop handoff package so PiWeb Plan (no tools) sees the exact upstream/downstream contract
+        # across proposal, experiments, paper, review (APR -> next-round iteration), and general stages.
+        # When an immutable `handoff_bundle_dir` was snapshotted for this command, read strictly from that snapshot.
+        if handoff_source is not None and stage in {"proposal", "experiments", "paper", "review", "general"}:
+            if handoff_bundle_dir is not None:
+                manifest_text = self._read_ws_file(handoff_bundle_dir, "manifest.json", 4000)
+                if manifest_text:
+                    parts.append(f"## Immutable handoff bundle manifest ({handoff_bundle_dir / 'manifest.json'})\n```json\n{manifest_text}\n```")
+            handoff_specs = [
+                ("proposal_finalization.json", "Finalized proposal receipt (proposal_finalization.json)", 4000),
+                ("proposal-requirements.json", "Confirmed protocol requirements (proposal-requirements.json)", 9000 if stage == "experiments" else 5000),
+                ("execution-protocol.json", "Execution protocol, baselines & falsification rules (execution-protocol.json)", 8000 if stage == "experiments" else 4000),
+                ("rq-contract.json", "Locked Research Question Contract (rq-contract.json)", 4000),
+                ("workspace-capabilities.json", "Workspace hardware & software capabilities (workspace-capabilities.json)", 3000),
+            ]
+            for fname, heading, lim in handoff_specs:
+                content = self._read_ws_file(handoff_source, fname, lim)
+                if content:
+                    parts.append(f"## {heading}\n```json\n{content}\n```")
+            if stage != "review":
+                lit_brief = self._read_ws_literature_brief(handoff_source, 4000)
+                if lit_brief:
+                    parts.append(f"## Verified proposal literature registry (proposal-literature.json)\n{lit_brief}")
         versions = sorted(p.get("versions", []), key=lambda v: v.get("date") or "")[-5:]
         parts.append("## Latest APD builds\n" + "\n".join(
             f"- {v['id']} · {v.get('date')} · {v.get('kind')} · pages {v.get('pages')} · inputs: {'; '.join(v.get('reasons') or []) or 'none recorded'}"
@@ -561,6 +656,7 @@ class CommandStore:
             out = {"id": cid, "project": record["project"], "stage": record["stage"], "text": record["text"],
                    "createdAt": record["createdAt"], "finishedAt": record.get("finishedAt"), "status": status,
                    "decision": record.get("decision"), "confirmation": confirmation, "ask": ask, "current": current,
+                   "handoff": record.get("handoff"),
                    "phases": [{"index": i + 1, "kind": v["phase"]["kind"], "sessionId": v["phase"]["sessionId"],
                                "toolMode": v["phase"]["toolMode"], "startedAt": v["phase"]["startedAt"], "state": v["state"],
                                "model": (v["parsed"] or {}).get("model"), "artifact": v["phase"].get("artifact")}
@@ -587,14 +683,107 @@ class CommandStore:
             out.append(r)
         return out
 
+    def _workspace_path(self, pid: str) -> Path:
+        return self.root / self.projects[pid]["workspace"]
+
+    def _validate_handoff_gate(
+        self,
+        pid: str,
+        stage: str,
+        *,
+        expected_handoff: dict | None = None,
+        require_handoff: bool = False,
+    ) -> dict | None:
+        """Unified handoff validation gate shared by Proposal first-round (`experiments`),
+        APR next-round (`review`), and `paper` commands."""
+        ws = self._workspace_path(pid)
+        present = handoff_contract.has_workspace_handoff(ws)
+        require_ready = bool(require_handoff) or bool(expected_handoff) or (
+            stage in {"experiments", "review", "paper"} and present
+        )
+        if not require_ready and not (present and stage != "proposal"):
+            return None
+        state = handoff_contract.inspect_workspace_handoff(ws)
+        if not state or not state.get("ready"):
+            if require_ready:
+                detail = "; ".join((state or {}).get("errors") or ["Handoff package is missing or invalid"])
+                raise CommandError(409, f"Cannot start {stage} command: handoff package is not executable ({detail}).")
+            return None
+        fp = dict(state["fingerprint"])
+        if isinstance(expected_handoff, dict):
+            subset = {
+                k: expected_handoff.get(k)
+                for k in handoff_contract.FINGERPRINT_FIELDS
+                if expected_handoff.get(k) is not None
+            }
+            if subset:
+                diffs = handoff_contract.fingerprint_mismatches(subset, {k: fp.get(k) for k in subset})
+                if diffs:
+                    raise CommandError(
+                        409,
+                        "Workspace handoff package changed before planning (" + "; ".join(diffs) + "). Reload and try again.",
+                    )
+        return state
+
+    def _verify_handoff_before_approval(self, record: dict) -> None:
+        ws = self._workspace_path(record["project"])
+        locked = record.get("handoff")
+        if locked:
+            bundle_dir_raw = locked.get("bundleDir")
+            if bundle_dir_raw:
+                bundle_errs = handoff_contract.verify_handoff_bundle(Path(bundle_dir_raw), locked)
+                if bundle_errs:
+                    raise CommandError(
+                        409,
+                        "Cannot approve execution: immutable handoff bundle failed integrity check ("
+                        + "; ".join(bundle_errs)
+                        + "). Create a new plan.",
+                    )
+            state = handoff_contract.inspect_workspace_handoff(ws)
+            if not state or not state.get("ready"):
+                detail = "; ".join((state or {}).get("errors") or ["Handoff package is missing or invalid"])
+                raise CommandError(
+                    409,
+                    f"Cannot approve execution: workspace handoff package is no longer valid ({detail}). Fix the package and create a new plan.",
+                )
+            diffs = handoff_contract.fingerprint_mismatches(locked, state["fingerprint"])
+            if diffs:
+                raise CommandError(
+                    409,
+                    "Cannot approve execution: workspace handoff package changed after planning ("
+                    + "; ".join(diffs)
+                    + "). Create a new plan for the updated proposal.",
+                )
+            return
+        if record.get("stage") in {"experiments", "review", "paper"} and handoff_contract.has_workspace_handoff(ws):
+            raise CommandError(
+                409,
+                "Cannot approve execution: a proposal handoff package was added to the workspace after this plan was created. Create a new plan.",
+            )
+
     # ---- actions
-    def create(self, pid: str, stage: str, text: str) -> dict:
+    def create(
+        self,
+        pid: str,
+        stage: str,
+        text: str,
+        *,
+        expected_handoff: dict | None = None,
+        require_handoff: bool = False,
+    ) -> dict:
         text = (text or "").strip()
         if stage not in STAGES:
             raise CommandError(400, "Unknown stage")
         if not text or len(text) > MAX_TEXT:
             raise CommandError(400, f"Instruction must be 1-{MAX_TEXT} characters")
         project = self._project(pid)
+        handoff_state = self._validate_handoff_gate(
+            pid,
+            stage,
+            expected_handoff=expected_handoff,
+            require_handoff=require_handoff,
+        )
+        bundle_dir: Path | None = None
         with self.lock:
             live = [self.view(r["id"]) for r in self.active()]
             live = [v for v in live if v["status"] not in TERMINAL]
@@ -604,13 +793,23 @@ class CommandStore:
             if sum(datetime.fromisoformat(r["createdAt"]).timestamp() > hour_ago for r in self._all()) >= MAX_PER_HOUR:
                 raise CommandError(429, "Hourly command limit reached")
             cid = f"cmd-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+            handoff_lock = None
+            if handoff_state is not None:
+                ws = self._workspace_path(pid)
+                bundle_dir = self._path(cid) / "handoff-bundle"
+                try:
+                    snap = handoff_contract.snapshot_handoff_bundle(ws, bundle_dir, handoff_state)
+                except (OSError, ValueError) as exc:
+                    raise CommandError(409, f"Failed to snapshot immutable handoff bundle: {exc}") from exc
+                handoff_lock = {**snap, "lockedAt": _now()}
             record = {"id": cid, "project": pid, "stage": stage, "text": text, "createdAt": _now(), "phases": [],
-                      "status": None, "decision": None,
+                      "status": None, "decision": None, "handoff": handoff_lock,
                       "baseline": {"versions": [v["id"] for v in project.get("versions", [])],
                                    "reviews": [r["id"] for r in project.get("reviews", [])]}}
             self._save(record)
         message = (PLAN_PROTOCOL + f"\n# Command {cid} · stage: {stage}\n\n## Instruction from the researcher\n{text}\n\n"
-                   + "# Real research records (excerpts, read-only)\n\n" + self.context(pid, stage))
+                   + "# Real research records (excerpts, read-only)\n\n"
+                   + self.context(pid, stage, handoff_bundle_dir=bundle_dir))
         cwd = self._cwd(pid)
         try:
             sid = self.piweb.new_session(cwd, message, tool_names=[])
@@ -640,6 +839,7 @@ class CommandStore:
                 return self.view(cid)
             if execution_blocked:
                 raise CommandError(409, execution_blocked)
+            self._verify_handoff_before_approval(record)
             record["decision"] = {"status": "approved", "at": _now(), "note": note}
             record["status"] = None
             record.pop("finishedAt", None)
@@ -648,8 +848,21 @@ class CommandStore:
                              if v["phase"]["kind"] in {"plan", "plan-reply"})
         outputs = self._path(cid) / "outputs"
         outputs.mkdir(parents=True, exist_ok=True)
+        locked = record.get("handoff") or {}
+        handoff_banner = (
+            f"\n## Verified Handoff Bundle (Immutable · Plan/Approve/Execute Locked)\n"
+            f"- bundle_dir: {locked.get('bundleDir')}\n"
+            f"- manifest: {Path(locked['bundleDir']) / 'manifest.json' if locked.get('bundleDir') else 'n/a'}\n"
+            f"- draft_id: {locked.get('draft_id')}\n"
+            f"- version: {locked.get('version')}\n"
+            f"- proposal_sha256: {locked.get('proposal_sha256')}\n"
+            f"- requirements_sha256: {locked.get('requirements_sha256')}\n"
+            f"- bundle_sha256: {locked.get('bundle_sha256')}\n"
+            if locked
+            else ""
+        )
         message = (EXEC_PROTOCOL.replace("{outputs}", str(outputs)).replace("{workspace}", str(self.root / self.projects[record["project"]]["workspace"]))
-                   + f"\n# Command {cid} · project {record['project']} · stage {record['stage']}\n\n## Original instruction\n{record['text']}\n\n"
+                   + f"\n# Command {cid} · project {record['project']} · stage {record['stage']}{handoff_banner}\n\n## Original instruction\n{record['text']}\n\n"
                    + f"## Approved plan (from the planning step)\n{plan_view['parsed']['finalText']}\n\n"
                    + f"## Operator note\n{note or '(none)'}\n")
         cwd = self._cwd(record["project"])

@@ -8,10 +8,46 @@ export interface CommandEvent { time: string | null; kind: 'prompt' | 'message' 
 export interface CommandArtifact { name: string; bytes: number; modified: string | null; url: string }
 export interface Confirmation { summary: string; actions: string[]; tools: string[]; estimatedCost: string; risk: string; modifies: string[]; unparsed: boolean }
 export interface CommandPhase { index: number; kind: string; sessionId: string; toolMode: 'none' | 'full'; startedAt: string; state: string; model: string | null; artifact?: string }
+export interface HandoffLock {
+  draft_id: string;
+  version: number | string;
+  proposal_sha256: string;
+  requirements_sha256: string;
+  bundle_sha256?: string;
+  bundleDir?: string;
+  lockedAt?: string;
+}
+export interface HandoffVerification {
+  present?: boolean;
+  ready?: boolean;
+  status?: string;
+  draft_id?: string | null;
+  version?: number | null;
+  proposal_sha256?: string | null;
+  actual_proposal_sha256?: string | null;
+  requirements_sha256?: string | null;
+  actual_requirements_sha256?: string | null;
+  bundle_sha256?: string | null;
+  requirements_status?: string | null;
+  claims_count?: number;
+  confirmed_at?: number | null;
+  artifacts?: Record<string, string>;
+  autonomous_execution_authorized?: boolean;
+  missing_files?: string[];
+  unresolved_claims?: Array<{
+    id: string;
+    claim_type?: string;
+    missing_fields?: string[];
+    gap?: string;
+  }>;
+  errors?: string[];
+  fingerprint?: HandoffLock | null;
+}
 export interface ResearchCommand {
   id: string; project: string; stage: CommandStage; text: string; createdAt: string; finishedAt?: string | null; status: CommandStatus;
   decision: { status: string; at: string; note: string; executionError?: string } | null; confirmation: Confirmation | null;
   ask: { question: string; options: string[]; multi: boolean } | null; current: { tool: string; role: string; detail: string } | null;
+  handoff?: HandoffLock | null;
   phases: CommandPhase[]; agent: string; cost: number; tokens: number; jobIds: string[]; artifacts: CommandArtifact[];
   error?: string | null; recent: CommandEvent[]; piwebReachable: boolean; events?: CommandEvent[];
 }
@@ -29,7 +65,24 @@ export const commandApi = {
   unlock: (passcode: string) => send<{ authorized: boolean }>('/api/operator/login', { passcode }),
   list: (project: string) => send<{ commands: ResearchCommand[] }>(`/api/commands?project=${encodeURIComponent(project)}`),
   detail: (id: string) => send<ResearchCommand>(`/api/commands/${id}`),
-  create: (project: string, stage: CommandStage, text: string) => send<ResearchCommand>('/api/commands', { project, stage, text }),
+  create: (
+    project: string,
+    stage: CommandStage,
+    text: string,
+    options?: HandoffLock | { handoff?: HandoffLock; require_handoff?: boolean },
+  ) => {
+    const payload: Record<string, unknown> = { project, stage, text };
+    if (options) {
+      if ('draft_id' in options) {
+        payload.handoff = options;
+        payload.require_handoff = true;
+      } else {
+        if (options.handoff) payload.handoff = options.handoff;
+        if (options.require_handoff) payload.require_handoff = true;
+      }
+    }
+    return send<ResearchCommand>('/api/commands', payload);
+  },
   decide: (id: string, decision: 'approve' | 'reject', note: string) => send<ResearchCommand>(`/api/commands/${id}/decision`, { decision, note }),
   reply: (id: string, message: string) => send<ResearchCommand>(`/api/commands/${id}/reply`, { message }),
   cancel: (id: string) => send<ResearchCommand>(`/api/commands/${id}/cancel`, {}),

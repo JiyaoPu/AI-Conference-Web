@@ -6,6 +6,7 @@ import { assetUrl } from './api';
 import { AXES } from './demo';
 import { Card, Empty, Modal, Stat } from './ui';
 import { ProposalLoop } from './ProposalLoop';
+import { commandApi, type HandoffVerification, type ResearchCommand } from './commands';
 
 // ---------- Types: mirror the read-only gateway payload; nothing is synthesized here.
 export interface Asset { url: string; label: string }
@@ -17,7 +18,7 @@ interface RDoc { title: string; asset: Asset; bytes: number; modified: string }
 interface RTable { name: string; asset: Asset; modified: string; columns: string[]; rows: number; groups: { name: string; rows: number }[] }
 interface RHandoff { time: string; identity: string; kind: string; protocolSha?: string; sealOk?: boolean; summary: string; claims: string[]; export?: string }
 interface RJob { id: string; request: string; kind: string; status: string; created: string; finished: string | null }
-export interface RealProjectData { id: string; name: string; subtitle: string; title: string; mappingNote?: string; requestedAlias?: string; runId: string; status: string; statusNote: string; statusSource?: Asset | null; updated: string | null; proposal?: Asset | null; proposalVersion: string; innovations: { title: string; summary: string; evidence: unknown; sourceIndex: number; source?: Asset | null }[]; versions: RVersion[]; reviews: RReview[]; latestReview: RReview | null; versionCount: number; archivedCount: number; latestVersion: string | null; versionSource?: Asset | null; warnings: string[]; real?: { workspace: string; documents: Record<string, RDoc[]>; handoffs: RHandoff[]; tables: RTable[]; jobs: RJob[]; jobCounts: Record<string, number>; runningJobs: RJob[]; stats: Record<string, number>; warnings: string[] } }
+export interface RealProjectData { id: string; name: string; subtitle: string; title: string; mappingNote?: string; requestedAlias?: string; runId: string; status: string; statusNote: string; statusSource?: Asset | null; updated: string | null; proposal?: Asset | null; proposalVersion: string; innovations: { title: string; summary: string; evidence: unknown; sourceIndex: number; source?: Asset | null }[]; versions: RVersion[]; reviews: RReview[]; latestReview: RReview | null; versionCount: number; archivedCount: number; latestVersion: string | null; versionSource?: Asset | null; warnings: string[]; real?: { workspace: string; handoff?: HandoffVerification | null; documents: Record<string, RDoc[]>; handoffs: RHandoff[]; tables: RTable[]; jobs: RJob[]; jobCounts: Record<string, number>; runningJobs: RJob[]; stats: Record<string, number>; warnings: string[] } }
 
 const DIM_ORDER = ['originality', 'importance_of_research_question', 'claims_supported', 'experimental_soundness', 'writing_clarity', 'community_value', 'prior_work_contextualization'];
 const COLORS = ['#6366f1', '#0ea5e9', '#22b8a0', '#f59e0b', '#ef4444', '#a855f7', '#64748b'];
@@ -101,7 +102,21 @@ export function RealProjectCard({ p, onOpen }: { p: RealProjectData; onOpen: () 
 }
 
 // ---------- Workspace
-export function RealWorkspace({ p, stage, navigate }: { p: RealProjectData; stage: Stage; navigate: (s: Stage) => void }) {
+export function RealWorkspace({
+  p,
+  stage,
+  navigate,
+  operatorConfigured = false,
+  operatorAuthorized = false,
+  onCommandCreated,
+}: {
+  p: RealProjectData;
+  stage: Stage;
+  navigate: (s: Stage) => void;
+  operatorConfigured?: boolean;
+  operatorAuthorized?: boolean;
+  onCommandCreated?: (cmd: ResearchCommand) => void;
+}) {
   const [doc, setDoc] = useState<RDoc | null>(null);
   const [version, setVersion] = useState<string>(latestBuild(p)?.id ?? '');
   const [review, setReview] = useState<string>(scored(p).at(-1)?.id ?? p.reviews.at(-1)?.id ?? '');
@@ -111,10 +126,10 @@ export function RealWorkspace({ p, stage, navigate }: { p: RealProjectData; stag
     <div className="notice real-notice"><ShieldCheck size={17} /><span>{stage === 'proposal' ? <><strong>Real research records · Proposal Loop connected.</strong> Reads live drafts, APR Merit, RQ Contract &amp; citations from the local Proposal Loop service; write actions require operator unlock.</> : <><strong>Real research records · read only.</strong> Every value below is read from existing APD/APR files and the job database. Nothing is generated, executed or written. Missing records are shown as missing.</>}</span></div>
     {p.mappingNote && <div className="notice slim">{p.mappingNote}</div>}
     {stage === 'overview' && <RealOverview p={p} navigate={navigate} openVersion={openVersion} openReview={openReview} />}
-    {stage === 'proposal' && <RealProposal p={p} open={setDoc} />}
+    {stage === 'proposal' && <RealProposal p={p} open={setDoc} onCommandCreated={onCommandCreated} />}
     {stage === 'experiments' && <RealExperiments p={p} open={setDoc} />}
     {(stage === 'paper' || stage === 'final') && <RealPaper p={p} selected={stage === 'final' ? latestBuild(p)?.id ?? '' : version} setSelected={setVersion} final={stage === 'final'} openReview={openReview} open={setDoc} />}
-    {stage === 'review' && <RealReview p={p} selected={review} setSelected={setReview} openVersion={openVersion} />}
+    {stage === 'review' && <RealReview p={p} selected={review} setSelected={setReview} openVersion={openVersion} operatorConfigured={operatorConfigured} operatorAuthorized={operatorAuthorized} onCommandCreated={onCommandCreated} />}
     {stage === 'history' && <RealHistory p={p} openVersion={openVersion} openReview={openReview} />}
     {doc && <DocumentModal doc={doc} onClose={() => setDoc(null)} />}
   </>;
@@ -144,7 +159,7 @@ function RealOverview({ p, navigate, openVersion, openReview }: { p: RealProject
   </>;
 }
 
-function RealProposal({ p, open }: { p: RealProjectData; open: (d: RDoc) => void }) {
+function RealProposal({ p, open, onCommandCreated }: { p: RealProjectData; open: (d: RDoc) => void; onCommandCreated?: (cmd: ResearchCommand) => void }) {
   const [fallbackOnly, setFallbackOnly] = useState(false);
   const [hasLoopDraft, setHasLoopDraft] = useState(true);
   const { text, error, loading } = useText(art(p.proposal));
@@ -159,6 +174,7 @@ function RealProposal({ p, open }: { p: RealProjectData; open: (d: RDoc) => void
       project={p}
       onFallbackOnly={() => setFallbackOnly(true)}
       onHasDraftChange={setHasLoopDraft}
+      onCommandCreated={onCommandCreated}
     />
     {(fallbackOnly || !hasLoopDraft) && (
       <Card>
@@ -253,19 +269,75 @@ function RealPaper({ p, selected, setSelected, final, openReview, open }: { p: R
 }
 
 // ---------- APR
-function RealReview({ p, selected, setSelected, openVersion }: { p: RealProjectData; selected: string; setSelected: (id: string) => void; openVersion: (id: string) => void }) {
+function RealReview({
+  p,
+  selected,
+  setSelected,
+  openVersion,
+  operatorConfigured = false,
+  operatorAuthorized = false,
+  onCommandCreated,
+}: {
+  p: RealProjectData;
+  selected: string;
+  setSelected: (id: string) => void;
+  openVersion: (id: string) => void;
+  operatorConfigured?: boolean;
+  operatorAuthorized?: boolean;
+  onCommandCreated?: (cmd: ResearchCommand) => void;
+}) {
   const [dims, setDims] = useState<string[]>(DIM_ORDER); const [showMean, setShowMean] = useState(true);
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffCmdId, setHandoffCmdId] = useState<string | null>(null);
+  const [handoffErr, setHandoffErr] = useState<string | null>(null);
   const reviews = sorted(p.reviews, r => r.date); const r = p.reviews.find(x => x.id === selected) ?? reviews.at(-1);
   const data = reviews.filter(x => x.score !== null).map((x, i) => ({ n: i + 1, label: `${x.version}`, date: day(x.date), mean: x.score, ...x.dimensions }));
   const report = useText(art(r?.report));
   if (!r) return <Card><Empty title="No APR reviews recorded" description="No APR review package exists for this project." /></Card>;
   const s = realStats(p);
+  const hs = p.real?.handoff ?? null;
+  const handoffReady = hs?.ready === true && Boolean(hs.fingerprint);
+  const handoffBadgeText = handoffReady
+    ? 'HANDOFF READY'
+    : hs?.status === 'frozen_incomplete'
+      ? 'FROZEN · NOT EXECUTABLE'
+      : hs?.present
+        ? 'HANDOFF INVALID'
+        : 'NO VERIFIED HANDOFF';
+  const handoffBadgeCls = handoffReady ? 'green' : hs?.status === 'frozen_incomplete' ? 'amber' : 'red';
+  const launchAprRevisionHandoff = async () => {
+    if (!handoffReady || !hs?.fingerprint) return;
+    setHandoffBusy(true);
+    setHandoffErr(null);
+    try {
+      const scoreSummary = r.score !== null ? `7-dim mean ${r.score.toFixed(2)}/10` : 'unscored';
+      const prompt = [
+        `Execute the next closed-loop revision round addressing APR review ${r.id.slice(0, 12)} of ${r.version} (${scoreSummary}, ${r.findingsCount} recorded findings):`,
+        `1. Inspect the APR findings (${r.findingsSource?.label ?? 'findings.json'}) and review report (${r.report?.label ?? 'review_report.md'}) alongside the immutable verified handoff bundle (draft ${hs.fingerprint.draft_id} v${hs.fingerprint.version}, protocol_sha ${hs.fingerprint.requirements_sha256.slice(0, 12)}, bundle_sha ${hs.fingerprint.bundle_sha256?.slice(0, 12) ?? ''}).`,
+        `2. Run targeted follow-up experiments/ablations to resolve major experimental or statistical findings, export clean APD long-format CSVs into paper/data/ aligned 1:1 with presentation.chart_requests, and append a new sealed experiment hand-off entry to HANDOFF.jsonl superseding the prior round.`,
+        `3. Update paper/paper.yaml (keeping non-ledger execution-record.json out of writing.material_files, and keeping visuals.images enabled with composition_library: builtin), then run apd_write_paper and apr_review_paper for the revised build.`,
+      ].join('\n');
+      const cmd = await commandApi.create(p.id, 'review', prompt, {
+        handoff: hs.fingerprint,
+        require_handoff: true,
+      });
+      setHandoffCmdId(cmd.id);
+      onCommandCreated?.(cmd);
+    } catch (err) {
+      setHandoffErr((err as Error).message);
+    } finally {
+      setHandoffBusy(false);
+    }
+  };
   return <>
     <div className="stats-grid"><Stat label="APR reviews" value={reviews.length} detail={`${s.reviewsScored} with seven valid dimensions`} /><Stat label="Reviewed text verified" value={s.bindingsVerified} detail={`${s.bindingsMismatch} mismatches · rest unverifiable`} /><Stat label="Latest seven-dimension mean" value={p.latestReview?.score?.toFixed(2) ?? '—'} detail="Dashboard-derived; APR has no overall score" /><Stat label="APR job failures recorded" value={p.real?.jobCounts['review:failed'] ?? 0} detail="Failed jobs produce no review" /></div>
     <Card><div className="section-heading"><div><h3>Score evolution across {data.length} scored reviews</h3><p>Each point is one recorded APR review, in time order. Reviewer variance means a change is not by itself proof of improvement.</p></div><label className="check"><input type="checkbox" checked={showMean} onChange={e => setShowMean(e.target.checked)} /> Mean (derived)</label></div><div className="dim-toggles">{DIM_ORDER.map((k, i) => <button key={k} className={dims.includes(k) ? 'active' : ''} style={{ borderColor: COLORS[i] }} onClick={() => setDims(d => d.includes(k) ? d.filter(x => x !== k) : [...d, k])}>{AXES[k]}</button>)}</div><div className="chart" role="img" aria-label="APR dimension scores by review"><ResponsiveContainer width="100%" height={320}><LineChart data={data} margin={{ top: 10, right: 20, left: -10, bottom: 0 }}><CartesianGrid strokeDasharray="4 4" vertical={false} /><XAxis dataKey="n" tickFormatter={n => data[n - 1]?.label ?? ''} interval="preserveStartEnd" /><YAxis domain={[0, 10]} ticks={[2, 4, 6, 8, 10]} /><Tooltip labelFormatter={n => `${data[Number(n) - 1]?.label} · ${data[Number(n) - 1]?.date}`} /><Legend />{DIM_ORDER.map((k, i) => dims.includes(k) && <Line key={k} type="stepAfter" dataKey={k} name={AXES[k]} stroke={COLORS[i]} dot={false} strokeWidth={1.6} isAnimationActive={false} />)}{showMean && <Line type="monotone" dataKey="mean" name="Mean (derived)" stroke="#111827" strokeWidth={2.4} dot={{ r: 2 }} isAnimationActive={false} />}</LineChart></ResponsiveContainer></div></Card>
     <div className="review-real-layout">
       <Card className="version-rail"><h3>Reviews</h3><div className="version-scroll">{reviews.slice().reverse().map(x => <button key={x.id} className={x.id === r.id ? 'active' : ''} onClick={() => setSelected(x.id)}><strong>{x.version}</strong><small>{fmt(x.date)}</small><span>{x.score !== null ? <b>{x.score.toFixed(2)}</b> : <b>invalid</b>}{x.duplicateOf && <em>duplicate</em>}<BindingBadge b={x.textBinding} /></span></button>)}</div></Card>
-      <Card className="version-detail"><div className="section-heading"><div><span className="eyebrow">APR REVIEW · JOB {r.id.slice(0, 12)}</span><h3>{r.version} · {fmt(r.date)}</h3><p className="muted">Archive association: {r.binding}{r.textBinding?.status === 'verified' ? ' — superseded by the SHA-256 text check below.' : ''}</p></div><button onClick={() => openVersion(r.version)}>Open reviewed build</button></div>
+      <Card className="version-detail"><div className="section-heading"><div><span className="eyebrow">APR REVIEW · JOB {r.id.slice(0, 12)}</span><h3>{r.version} · {fmt(r.date)}</h3><p className="muted">Archive association: {r.binding}{r.textBinding?.status === 'verified' ? ' — superseded by the SHA-256 text check below.' : ''}</p></div><div className="button-group"><span className={`tag ${handoffBadgeCls}`}>{handoffBadgeText}</span><button onClick={() => openVersion(r.version)}>Open reviewed build</button>{operatorConfigured && <button className="primary" disabled={handoffBusy || !operatorAuthorized || !handoffReady} title={!handoffReady ? (hs?.errors?.join('; ') || 'Verified proposal handoff package required before dispatching next loop') : !operatorAuthorized ? 'Unlock operator access in Research Command panel first' : undefined} onClick={() => void launchAprRevisionHandoff()}><FlaskConical size={14} /> {handoffBusy ? 'Dispatching…' : 'Handoff findings to next loop'}</button>}</div></div>
+        {!handoffReady && operatorConfigured && <div className="notice slim"><ShieldAlert size={14} /> <span>Next-loop handoff blocked until the workspace handoff package passes live verification: {hs?.errors?.join('; ') || 'missing finalized proposal handoff package'}.</span></div>}
+        {handoffCmdId && <div className="notice slim"><CheckCircle2 size={14} /> Dispatched next-round revision command <code>{handoffCmdId}</code> to PiWeb. Review its Plan in the <strong>Research Command</strong> panel above and click <strong>Approve &amp; execute</strong>.</div>}
+        {handoffErr && <div className="error-box" role="alert">{handoffErr}</div>}
         <div className="notice"><BindingBadge b={r.textBinding} /> <span>{r.textBinding?.note}</span></div>
         <div className="mini-scores">{DIM_ORDER.map(k => <div key={k}><span>{AXES[k]}</span><strong>{r.dimensions[k] ?? '—'}<small>/10</small></strong></div>)}</div>
         {Object.keys(r.outcomes).length > 0 && <div className="venue-row">{Object.entries(r.outcomes).map(([k, o]) => <span key={k} className="tag">{k} · {o.replace(/_/g, ' ')}</span>)}</div>}

@@ -18,6 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import settings
+try:
+    import handoff_contract
+except ImportError:  # pragma: no cover - package-qualified import
+    from backend import handoff_contract
 
 HERE = Path(__file__).resolve().parent
 TEXT_SUFFIXES = {".tex", ".bib", ".sty", ".cls", ".bst"}
@@ -297,7 +301,8 @@ def enrich(catalog, snapshot: dict, root: Path) -> dict:
             summary = _cached("csv", path, _csv_summary)
             tables.append({"name": path.name, "asset": asset, "modified": _iso(path.stat().st_mtime), **summary})
         docs = cfg.get("documents", {})
-        handoffs = _handoffs(workspace / cfg["handoffs"]) if cfg.get("handoffs") else []
+        handoff_path = (workspace / cfg["handoffs"]) if cfg.get("handoffs") else (workspace / "HANDOFF.jsonl")
+        handoffs = _handoffs(handoff_path) if handoff_path.is_file() else []
         if not handoffs:
             warnings.append("No structured experiment hand-off file is registered; experiment chronology comes from the logs below.")
 
@@ -308,6 +313,7 @@ def enrich(catalog, snapshot: dict, root: Path) -> dict:
         reviews_valid = [r for r in project["reviews"] if r.get("score") is not None]
         project["real"] = {
             "workspace": str(workspace.relative_to(root)),
+            "handoff": handoff_contract.inspect_workspace_handoff(workspace),
             "documents": {name: _documents(catalog, root, workspace, patterns) for name, patterns in docs.items()},
             "handoffs": handoffs,
             "tables": tables,
